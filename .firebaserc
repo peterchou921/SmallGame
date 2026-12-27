@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "fine-facility-s3zd3",
+    "production": "fine-facility-s3zd3"
+  }
+}

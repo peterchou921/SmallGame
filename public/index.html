@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+  <meta name="theme-color" content="#0f1419" />
+  <title>線上對講機</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 大廳畫面 -->
+    <main id="lobbyView" class="card lobby-card">
+      <header class="brand-header">
+        <div class="brand-badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="7" y="6" width="10" height="15" rx="2" />
+            <path d="M10 6V2" />
+            <path d="M10 11h4" />
+            <circle cx="12" cy="16" r="1.6" />
+            <path d="M4.5 9.5a5 5 0 0 0 0 7" />
+            <path d="M19.5 9.5a5 5 0 0 1 0 7" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">線上對講機</h1>
+          <p class="brand-subtitle">開啟房間、設定 6 位數密碼，打開網址即可通話</p>
+        </div>
+      </header>
+
+      <div id="inviteBanner" class="invite-banner hidden" role="status">
+        <div class="invite-banner-title" id="inviteBannerTitle">準備加入頻道</div>
+        <div class="invite-banner-sub" id="inviteBannerSub"></div>
+      </div>
+
+      <div class="tab-bar" role="tablist" aria-label="頻道模式">
+        <button id="tabCreate" class="tab-btn active" role="tab" aria-selected="true" type="button">建立房間</button>
+        <button id="tabJoin" class="tab-btn" role="tab" aria-selected="false" type="button">加入房間</button>
+      </div>
+
+      <div id="lobbyError" class="alert alert-error hidden" role="alert"></div>
+
+      <!-- 建立房間表單 -->
+      <form id="createForm" class="form-stack" autocomplete="off">
+        <label class="field">
+          <span class="field-label">你的暱稱</span>
+          <input id="createNickname" type="text" maxlength="24" placeholder="例如：小陳、領隊" />
+        </label>
+
+        <label class="field">
+          <span class="field-label">房間名稱 <small class="muted">（選填）</small></span>
+          <input id="createRoomName" type="text" maxlength="32" placeholder="例如：週末露營隊" />
+        </label>
+
+        <div class="field">
+          <span class="field-label">房間密碼（6 位數字）</span>
+          <div class="pin-row">
+            <input
+              id="createPin"
+              class="pin-input"
+              type="text"
+              inputmode="numeric"
+              pattern="[0-9]{6}"
+              maxlength="6"
+              placeholder="000000"
+              aria-label="六位數房間密碼"
+              required
+            />
+            <button id="rerollPinBtn" class="btn btn-secondary" type="button" title="重新產生隨機六位數密碼">
+              🎲 重新隨機
+            </button>
+          </div>
+          <span class="field-hint">可直接使用隨機密碼，或自行修改成好記的 6 位數字</span>
+        </div>
+
+        <button id="createSubmitBtn" class="btn btn-primary btn-lg" type="submit">建立並進入頻道</button>
+      </form>
+
+      <!-- 加入房間表單 -->
+      <form id="joinForm" class="form-stack hidden" autocomplete="off">
+        <label class="field">
+          <span class="field-label">房間編號（4 碼）</span>
+          <input
+            id="joinRoomId"
+            class="code-input"
+            type="text"
+            maxlength="4"
+            placeholder="例如：K7M4"
+            autocapitalize="characters"
+            required
+          />
+        </label>
+
+        <label class="field">
+          <span class="field-label">房間密碼（6 位數字）</span>
+          <input
+            id="joinPin"
+            class="pin-input"
+            type="text"
+            inputmode="numeric"
+            pattern="[0-9]{6}"
+            maxlength="6"
+            placeholder="請輸入 6 位數密碼"
+            required
+          />
+        </label>
+
+        <label class="field">
+          <span class="field-label">你的暱稱</span>
+          <input id="joinNickname" type="text" maxlength="24" placeholder="例如：阿明" />
+        </label>
+
+        <button id="joinSubmitBtn" class="btn btn-primary btn-lg" type="submit">驗證密碼並加入</button>
+      </form>
+
+      <footer class="lobby-footer">
+        語音僅作即時轉發，不錄音也不留存；全員離開 3 分鐘後自動回收房間。
+      </footer>
+    </main>
+
+    <!-- 對講機主畫面 -->
+    <main id="roomView" class="card radio-card hidden">
+      <header class="room-header">
+        <div class="room-heading">
+          <div class="conn-line">
+            <span id="connDot" class="conn-dot"></span>
+            <span id="connText" class="conn-text">連線中…</span>
+            <span id="roomIdBadge" class="room-id-badge">----</span>
+          </div>
+          <h2 id="roomNameDisplay" class="room-name">對講頻道</h2>
+        </div>
+        <div class="room-header-actions">
+          <button id="closeRoomBtn" class="btn btn-danger-ghost btn-sm hidden" type="button">解散</button>
+          <button id="leaveRoomBtn" class="btn btn-secondary btn-sm" type="button">離開</button>
+        </div>
+      </header>
+
+      <section class="share-bar" aria-label="密碼與邀請">
+        <div class="pin-display-group">
+          <span class="pin-caption">密碼</span>
+          <span id="roomPinText" class="pin-value">••••••</span>
+          <button id="togglePinBtn" class="icon-btn" type="button" aria-label="顯示或隱藏密碼" title="顯示或隱藏密碼">👁</button>
+        </div>
+        <div class="share-actions">
+          <button id="copyLinkBtn" class="btn btn-secondary btn-sm" type="button">複製連結</button>
+          <button id="copyInviteBtn" class="btn btn-accent-soft btn-sm" type="button">複製完整邀請</button>
+        </div>
+      </section>
+
+      <!-- LCD 狀態螢幕 -->
+      <section id="lcdScreen" class="lcd-screen state-idle" aria-live="polite">
+        <div class="lcd-top">
+          <span id="lcdModeTag" class="lcd-tag">STANDBY · 待命</span>
+          <span id="lcdTimer" class="lcd-timer">00:00 / 01:00</span>
+        </div>
+        <div id="lcdStatusMain" class="lcd-main">頻道空閒，按下即可發話</div>
+        <div id="lcdStatusSub" class="lcd-sub">同時僅限一人說話，音質清晰低延遲</div>
+        <div id="meterBars" class="meter-bars" aria-hidden="true"></div>
+      </section>
+
+      <!-- 中央大顆 PTT 按鈕 -->
+      <section class="ptt-zone">
+        <button id="pttBtn" class="ptt-btn state-idle" type="button" aria-label="對講發話按鈕">
+          <span class="ptt-ring" aria-hidden="true"></span>
+          <span class="ptt-core">
+            <span id="pttIcon" class="ptt-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z" />
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                <path d="M12 19v3" />
+                <path d="M8 22h8" />
+              </svg>
+            </span>
+            <span id="pttLabel" class="ptt-label">按住說話</span>
+            <span id="pttHint" class="ptt-hint">放開結束 · 支援空白鍵</span>
+          </span>
+        </button>
+
+        <div class="mode-switch" role="group" aria-label="發話模式">
+          <button id="modeHoldBtn" class="mode-btn active" type="button">按住說話 (PTT)</button>
+          <button id="modeToggleBtn" class="mode-btn" type="button">點擊鎖定開麥</button>
+        </div>
+      </section>
+
+      <!-- 快捷控制列 -->
+      <section class="utility-grid" aria-label="通話設定">
+        <button id="beepsToggleBtn" class="util-btn active" type="button">
+          <span class="util-dot"></span>
+          <span>提示音</span>
+        </button>
+        <button id="filterToggleBtn" class="util-btn" type="button">
+          <span class="util-dot"></span>
+          <span>復古濾波</span>
+        </button>
+        <button id="muteToggleBtn" class="util-btn" type="button">
+          <span class="util-dot"></span>
+          <span>收聽靜音</span>
+        </button>
+        <button id="micStatusBtn" class="util-btn" type="button">
+          <span class="util-dot"></span>
+          <span id="micStatusText">啟用麥克風</span>
+        </button>
+      </section>
+
+      <!-- 在線成員 -->
+      <section class="members-panel" aria-label="在線成員">
+        <div class="members-header">
+          <span>在線成員</span>
+          <span id="memberCountBadge" class="count-badge">0 / 20</span>
+        </div>
+        <ul id="membersList" class="members-list"></ul>
+      </section>
+
+      <div class="screen-note">
+        使用期間請保持網頁在前景畫面，避免手機系統暫停麥克風與連線。
+      </div>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
