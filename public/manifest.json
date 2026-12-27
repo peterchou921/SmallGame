@@ -1,0 +1,30 @@
+{
+  "name": "線上對講機",
+  "short_name": "對講機",
+  "description": "免安裝 App、支援六位數密碼房號、即時地圖定位與經典拍碼聲的線上對講機",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0c1116",
+  "theme_color": "#0f1419",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

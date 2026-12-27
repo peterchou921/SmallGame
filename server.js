@@ -12,6 +12,47 @@ const ROOM_ID_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
 const ROOM_ID_LENGTH = 4;
 const PIN_REGEX = /^\d{6}$/;
 
+const VALID_ROGER_TONES = new Set([
+  'motorola_mdc',
+  'motorola_talk_permit',
+  'nextel_chirp',
+  'roger_classic',
+  'nasa_quindar',
+  'kenwood_kpt',
+  'squelch_tail',
+  'none',
+]);
+
+const VALID_START_TONES = new Set([
+  'classic_chirp',
+  'motorola_mdc',
+  'motorola_talk_permit',
+  'squelch_open',
+  'none',
+]);
+
+const QUICK_STATUS_MAP = {
+  roger: '收到 👍',
+  wait: '等我一下 ✋',
+  traffic: '前面塞車 🚗',
+  pullover: '先靠邊停 🅿️',
+  onway: '已在路上 🏃',
+};
+
+function normalizeRogerTone(raw, fallback = 'roger_classic') {
+  if (typeof raw === 'string' && VALID_ROGER_TONES.has(raw)) {
+    return raw;
+  }
+  return fallback;
+}
+
+function normalizeStartTone(raw, fallback = 'classic_chirp') {
+  if (typeof raw === 'string' && VALID_START_TONES.has(raw)) {
+    return raw;
+  }
+  return fallback;
+}
+
 const DEFAULTS = {
   maxRooms: 500,
   maxPeersPerRoom: 20,
@@ -23,6 +64,9 @@ const DEFAULTS = {
   maxBufferedAmount: 65_536,
   rateLimitMaxFailures: 5,
   rateLimitWindowMs: 60_000,
+  locationMinIntervalMs: 2_000,
+  staleLocationMs: 300_000,
+  quickStatusCooldownMs: 1_500,
 };
 
 function generateRoomId(existingRooms) {
@@ -69,10 +113,33 @@ function sanitizeText(raw, fallback, maxLen) {
   return Array.from(cleaned).slice(0, maxLen).join('');
 }
 
+function isValidLatLng(lat, lng) {
+  return (
+    typeof lat === 'number' && Number.isFinite(lat) && lat >= -90 && lat <= 90 &&
+    typeof lng === 'number' && Number.isFinite(lng) && lng >= -180 && lng <= 180
+  );
+}
+
 function safeSendJson(ws, payload) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
   }
+}
+
+function serializeStaleLocation(entry) {
+  return {
+    peerId: entry.peerId,
+    nickname: entry.nickname,
+    isHost: entry.isHost,
+    lat: entry.lat,
+    lng: entry.lng,
+    accuracy: entry.accuracy,
+    speed: entry.speed,
+    heading: entry.heading,
+    updatedAt: entry.updatedAt,
+    offlineAt: entry.offlineAt,
+    stale: true,
+  };
 }
 
 export function createWalkieTalkieServer(options = {}) {
@@ -86,12 +153,21 @@ export function createWalkieTalkieServer(options = {}) {
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'no-referrer');
+    // Required by OpenStreetMap tile usage policy without leaking query strings
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
 
   app.use(express.json({ limit: '16kb' }));
+  app.use(
+    '/vendor/leaflet',
+    express.static(path.join(__dirname, 'node_modules/leaflet/dist')),
+  );
   app.use(express.static(path.join(__dirname, 'public')));
+
+  app.get('/api/maps-config', (_req, res) => {
+    res.json({ provider: 'osm' });
+  });
 
   function pruneRateLimits(now = Date.now()) {
     for (const [key, entry] of pinFailures.entries()) {
@@ -149,6 +225,27 @@ export function createWalkieTalkieServer(options = {}) {
     }
   }
 
+  function clearStaleLocation(room, peerId) {
+    const stale = room.staleLocations.get(peerId);
+    if (!stale) return false;
+    if (stale.timer) {
+      clearTimeout(stale.timer);
+      stale.timer = null;
+    }
+    room.staleLocations.delete(peerId);
+    return true;
+  }
+
+  function clearAllStaleLocations(room) {
+    for (const stale of room.staleLocations.values()) {
+      if (stale.timer) {
+        clearTimeout(stale.timer);
+        stale.timer = null;
+      }
+    }
+    room.staleLocations.clear();
+  }
+
   function clearRoomCleanupTimer(room) {
     if (room.cleanupTimer) {
       clearTimeout(room.cleanupTimer);
@@ -161,6 +258,7 @@ export function createWalkieTalkieServer(options = {}) {
     room.cleanupTimer = setTimeout(() => {
       if (room.peers.size === 0) {
         clearSpeakerTimers(room);
+        clearAllStaleLocations(room);
         rooms.delete(room.id);
       }
     }, cfg.roomGraceMs);
@@ -175,6 +273,7 @@ export function createWalkieTalkieServer(options = {}) {
       peerId: room.speaker.peerId,
       nickname: room.speaker.nickname,
       startedAt: room.speaker.startedAt,
+      startTone: room.speaker.startTone || 'classic_chirp',
     };
   }
 
@@ -186,10 +285,30 @@ export function createWalkieTalkieServer(options = {}) {
         nickname: peer.nickname,
         isHost: peer.id === room.hostPeerId,
         isSpeaking: room.speaker?.peerId === peer.id,
+        sharingLocation: Boolean(peer.location),
         joinedAt: peer.joinedAt,
       });
     }
     list.sort((a, b) => a.joinedAt - b.joinedAt);
+    return list;
+  }
+
+  function listLocations(room) {
+    const list = [];
+    for (const peer of room.peers.values()) {
+      if (!peer.location) continue;
+      list.push({
+        peerId: peer.id,
+        nickname: peer.nickname,
+        isHost: peer.id === room.hostPeerId,
+        ...peer.location,
+        stale: false,
+      });
+    }
+    for (const stale of room.staleLocations.values()) {
+      if (room.peers.get(stale.peerId)?.location) continue;
+      list.push(serializeStaleLocation(stale));
+    }
     return list;
   }
 
@@ -213,18 +332,21 @@ export function createWalkieTalkieServer(options = {}) {
     });
   }
 
-  function releaseFloor(room, reason = 'released') {
+  function releaseFloor(room, reason = 'released', extra = {}) {
     if (!room.speaker) return;
     const previous = {
       peerId: room.speaker.peerId,
       nickname: room.speaker.nickname,
     };
+    const rogerTone = room.speaker.rogerTone || 'roger_classic';
     clearSpeakerTimers(room);
     room.speaker = null;
     broadcastJson(room, {
       type: 'floor_released',
       previousSpeaker: previous,
       reason,
+      rogerTone,
+      ...extra,
     });
   }
 
@@ -244,24 +366,36 @@ export function createWalkieTalkieServer(options = {}) {
     }
   }
 
-  function acquireFloor(room, peer) {
+  function acquireFloor(room, peer, opts = {}) {
+    const startTone = normalizeStartTone(opts.startTone, 'classic_chirp');
+    const rogerTone = normalizeRogerTone(opts.rogerTone, 'roger_classic');
+    const priority = Boolean(opts.priority);
+
     if (room.speaker) {
       if (room.speaker.peerId === peer.id) {
+        room.speaker.startTone = startTone;
+        room.speaker.rogerTone = rogerTone;
         safeSendJson(peer.ws, {
           type: 'ptt_granted',
           startedAt: room.speaker.startedAt,
           maxTalkMs: cfg.maxTalkMs,
+          startTone,
         });
         return;
       }
-      safeSendJson(peer.ws, {
-        type: 'floor_busy',
-        speaker: {
-          peerId: room.speaker.peerId,
-          nickname: room.speaker.nickname,
-        },
-      });
-      return;
+
+      if (priority && peer.id === room.hostPeerId) {
+        releaseFloor(room, 'preempted', { preemptedBy: peer.nickname });
+      } else {
+        safeSendJson(peer.ws, {
+          type: 'floor_busy',
+          speaker: {
+            peerId: room.speaker.peerId,
+            nickname: room.speaker.nickname,
+          },
+        });
+        return;
+      }
     }
 
     const startedAt = Date.now();
@@ -278,6 +412,8 @@ export function createWalkieTalkieServer(options = {}) {
       peerId: peer.id,
       nickname: peer.nickname,
       startedAt,
+      startTone,
+      rogerTone,
       maxTimer,
       watchdogTimer: null,
     };
@@ -287,24 +423,29 @@ export function createWalkieTalkieServer(options = {}) {
       type: 'ptt_granted',
       startedAt,
       maxTalkMs: cfg.maxTalkMs,
+      startTone,
     });
     broadcastJson(room, {
       type: 'floor_acquired',
       speaker: { peerId: peer.id, nickname: peer.nickname },
       startedAt,
       maxTalkMs: cfg.maxTalkMs,
+      startTone,
     });
   }
 
   function removePeer(room, peerId, revokeToken) {
     const existing = room.peers.get(peerId);
+    const hadLiveLocation = Boolean(existing?.location);
     if (room.speaker?.peerId === peerId) {
       releaseFloor(room, 'disconnected');
     }
     if (existing) {
       room.peers.delete(peerId);
     }
+
     if (revokeToken) {
+      const hadStale = clearStaleLocation(room, peerId);
       for (const [tok, session] of room.tokens.entries()) {
         if (session.peerId === peerId) {
           room.tokens.delete(tok);
@@ -316,9 +457,57 @@ export function createWalkieTalkieServer(options = {}) {
         for (const session of room.tokens.values()) {
           session.isHost = session.peerId === room.hostPeerId;
         }
+        for (const stale of room.staleLocations.values()) {
+          stale.isHost = stale.peerId === room.hostPeerId;
+        }
       }
+      if (room.peers.size > 0) {
+        if (hadLiveLocation || hadStale) {
+          broadcastJson(room, { type: 'location_removed', peerId });
+        }
+        broadcastMembersUpdate(room);
+      } else {
+        scheduleRoomCleanup(room);
+      }
+      return;
     }
+
+    // Unexpected disconnect: keep last known location as stale briefly
+    let staleSnapshot = null;
+    if (hadLiveLocation && existing) {
+      clearStaleLocation(room, peerId);
+      const timer = setTimeout(() => {
+        if (!rooms.has(room.id)) return;
+        const removed = clearStaleLocation(room, peerId);
+        if (removed && room.peers.size > 0) {
+          broadcastJson(room, { type: 'location_removed', peerId });
+        }
+      }, cfg.staleLocationMs);
+      if (typeof timer.unref === 'function') {
+        timer.unref();
+      }
+      const entry = {
+        peerId: existing.id,
+        nickname: existing.nickname,
+        isHost: existing.id === room.hostPeerId,
+        lat: existing.location.lat,
+        lng: existing.location.lng,
+        accuracy: existing.location.accuracy,
+        speed: existing.location.speed,
+        heading: existing.location.heading,
+        updatedAt: existing.location.updatedAt,
+        offlineAt: Date.now(),
+        stale: true,
+        timer,
+      };
+      room.staleLocations.set(peerId, entry);
+      staleSnapshot = serializeStaleLocation(entry);
+    }
+
     if (room.peers.size > 0) {
+      if (staleSnapshot) {
+        broadcastJson(room, { type: 'location_stale', location: staleSnapshot });
+      }
       broadcastMembersUpdate(room);
     } else {
       scheduleRoomCleanup(room);
@@ -328,6 +517,7 @@ export function createWalkieTalkieServer(options = {}) {
   function closeRoom(room, reason = 'host_closed') {
     clearRoomCleanupTimer(room);
     clearSpeakerTimers(room);
+    clearAllStaleLocations(room);
     room.speaker = null;
     broadcastJson(room, { type: 'room_closed', reason });
     for (const peer of room.peers.values()) {
@@ -359,6 +549,7 @@ export function createWalkieTalkieServer(options = {}) {
       roomName: room.name,
       memberCount: room.peers.size,
       maxMembers: cfg.maxPeersPerRoom,
+      locked: room.locked,
     });
   });
 
@@ -391,11 +582,14 @@ export function createWalkieTalkieServer(options = {}) {
       pinHash,
       pinPlain: pin,
       hostPeerId: peerId,
+      locked: false,
+      waypoint: null,
       createdAt: now,
       tokens: new Map([
         [token, { peerId, nickname, isHost: true, joinedAt: now }],
       ]),
       peers: new Map(),
+      staleLocations: new Map(),
       speaker: null,
       cleanupTimer: null,
     };
@@ -430,6 +624,10 @@ export function createWalkieTalkieServer(options = {}) {
     const room = rooms.get(roomId);
     if (!room) {
       return res.status(404).json({ error: '找不到此房間，請確認房號是否正確' });
+    }
+
+    if (room.locked) {
+      return res.status(423).json({ error: '此房間目前已由房主鎖定，暫停新成員加入' });
     }
 
     if (room.peers.size >= cfg.maxPeersPerRoom) {
@@ -540,6 +738,8 @@ export function createWalkieTalkieServer(options = {}) {
       id: session.peerId,
       nickname: session.nickname,
       joinedAt: existing ? existing.joinedAt : session.joinedAt,
+      location: existing ? existing.location : null,
+      lastQuickStatusAt: existing ? existing.lastQuickStatusAt : 0,
       ws,
       explicitlyLeft: false,
     };
@@ -556,12 +756,15 @@ export function createWalkieTalkieServer(options = {}) {
       roomId: room.id,
       roomName: room.name,
       pin: room.pinPlain,
+      locked: room.locked,
+      waypoint: room.waypoint,
       self: {
         peerId: peer.id,
         nickname: peer.nickname,
         isHost: peer.id === room.hostPeerId,
       },
       members: listMembers(room),
+      locations: listLocations(room),
       memberCount: room.peers.size,
       maxMembers: cfg.maxPeersPerRoom,
       hostPeerId: room.hostPeerId,
@@ -604,13 +807,168 @@ export function createWalkieTalkieServer(options = {}) {
 
       switch (msg.type) {
         case 'ptt_start':
-          acquireFloor(room, peer);
+          acquireFloor(room, peer, {
+            startTone: msg.startTone,
+            rogerTone: msg.rogerTone,
+            priority: msg.priority,
+          });
           break;
         case 'ptt_end':
           if (room.speaker?.peerId === peer.id) {
+            if (typeof msg.rogerTone === 'string' && VALID_ROGER_TONES.has(msg.rogerTone)) {
+              room.speaker.rogerTone = msg.rogerTone;
+            }
             releaseFloor(room, 'released');
           }
           break;
+        case 'location_update': {
+          const { lat, lng } = msg;
+          if (!isValidLatLng(lat, lng)) return;
+
+          const now = Date.now();
+          if (peer.location && now - peer.location.updatedAt < cfg.locationMinIntervalMs) {
+            return;
+          }
+          let accuracy = null;
+          if (typeof msg.accuracy === 'number' && Number.isFinite(msg.accuracy) && msg.accuracy >= 0) {
+            accuracy = Math.round(Math.min(msg.accuracy, 100_000) * 10) / 10;
+          }
+          let speed = null;
+          if (typeof msg.speed === 'number' && Number.isFinite(msg.speed) && msg.speed >= 0) {
+            speed = Math.round(Math.min(msg.speed, 200) * 10) / 10;
+          }
+          let heading = null;
+          if (typeof msg.heading === 'number' && Number.isFinite(msg.heading) && msg.heading >= 0 && msg.heading <= 360) {
+            heading = Math.round(msg.heading);
+          }
+
+          clearStaleLocation(room, peer.id);
+          const wasSharing = Boolean(peer.location);
+          peer.location = { lat, lng, accuracy, speed, heading, updatedAt: now };
+          broadcastJson(room, {
+            type: 'location_updated',
+            location: {
+              peerId: peer.id,
+              nickname: peer.nickname,
+              isHost: peer.id === room.hostPeerId,
+              ...peer.location,
+              stale: false,
+            },
+          });
+          if (!wasSharing) {
+            broadcastMembersUpdate(room);
+          }
+          break;
+        }
+        case 'location_clear': {
+          const hadLive = peer.location !== null;
+          peer.location = null;
+          const hadStale = clearStaleLocation(room, peer.id);
+          if (hadLive || hadStale) {
+            broadcastJson(room, { type: 'location_removed', peerId: peer.id });
+            broadcastMembersUpdate(room);
+          }
+          break;
+        }
+        case 'quick_status': {
+          const code = typeof msg.code === 'string' ? msg.code : '';
+          const text = QUICK_STATUS_MAP[code];
+          if (!text) return;
+          const now = Date.now();
+          if (now - peer.lastQuickStatusAt < cfg.quickStatusCooldownMs) return;
+          peer.lastQuickStatusAt = now;
+          broadcastJson(room, {
+            type: 'quick_status',
+            peerId: peer.id,
+            nickname: peer.nickname,
+            code,
+            text,
+            ts: now,
+          });
+          break;
+        }
+        case 'set_waypoint': {
+          if (room.hostPeerId !== peer.id) {
+            safeSendJson(ws, { type: 'error', message: '只有房主可以設定集合點' });
+            return;
+          }
+          const { lat, lng } = msg;
+          if (!isValidLatLng(lat, lng)) {
+            safeSendJson(ws, { type: 'error', message: '集合點座標無效' });
+            return;
+          }
+          const label = sanitizeText(msg.label, '集合點', 30);
+          room.waypoint = {
+            lat,
+            lng,
+            label,
+            setBy: peer.nickname,
+            updatedAt: Date.now(),
+          };
+          broadcastJson(room, { type: 'waypoint_updated', waypoint: room.waypoint });
+          break;
+        }
+        case 'clear_waypoint':
+          if (room.hostPeerId !== peer.id) {
+            safeSendJson(ws, { type: 'error', message: '只有房主可以清除集合點' });
+            return;
+          }
+          room.waypoint = null;
+          broadcastJson(room, { type: 'waypoint_updated', waypoint: null });
+          break;
+        case 'set_room_lock':
+          if (room.hostPeerId !== peer.id) {
+            safeSendJson(ws, { type: 'error', message: '只有房主可以鎖定或解鎖房間' });
+            return;
+          }
+          room.locked = Boolean(msg.locked);
+          broadcastJson(room, { type: 'room_meta_update', locked: room.locked });
+          break;
+        case 'kick_peer': {
+          if (room.hostPeerId !== peer.id) {
+            safeSendJson(ws, { type: 'error', message: '只有房主可以移出成員' });
+            return;
+          }
+          const targetId = typeof msg.targetPeerId === 'string' ? msg.targetPeerId : '';
+          if (!targetId || targetId === peer.id || !room.peers.has(targetId)) {
+            return;
+          }
+          const target = room.peers.get(targetId);
+          target.explicitlyLeft = true;
+          safeSendJson(target.ws, { type: 'kicked', reason: '你已被房主移出房間' });
+          removePeer(room, targetId, true);
+          try {
+            target.ws.close(4005, 'Kicked');
+          } catch {
+            target.ws.terminate();
+          }
+          break;
+        }
+        case 'transfer_host': {
+          if (room.hostPeerId !== peer.id) {
+            safeSendJson(ws, { type: 'error', message: '只有房主可以移交權限' });
+            return;
+          }
+          const targetId = typeof msg.targetPeerId === 'string' ? msg.targetPeerId : '';
+          if (!targetId || targetId === peer.id || !room.peers.has(targetId)) {
+            return;
+          }
+          const target = room.peers.get(targetId);
+          room.hostPeerId = targetId;
+          for (const tokSession of room.tokens.values()) {
+            tokSession.isHost = tokSession.peerId === room.hostPeerId;
+          }
+          for (const stale of room.staleLocations.values()) {
+            stale.isHost = stale.peerId === room.hostPeerId;
+          }
+          broadcastMembersUpdate(room);
+          broadcastJson(room, {
+            type: 'host_changed',
+            hostPeerId: targetId,
+            hostNickname: target.nickname,
+          });
+          break;
+        }
         case 'leave':
           peer.explicitlyLeft = true;
           removePeer(room, peer.id, true);
@@ -624,7 +982,11 @@ export function createWalkieTalkieServer(options = {}) {
           closeRoom(room, 'host_closed');
           break;
         case 'ping':
-          safeSendJson(ws, { type: 'pong', ts: Date.now() });
+          safeSendJson(ws, {
+            type: 'pong',
+            ts: Date.now(),
+            clientTs: typeof msg.clientTs === 'number' && Number.isFinite(msg.clientTs) ? msg.clientTs : null,
+          });
           break;
         default:
           break;
@@ -632,7 +994,7 @@ export function createWalkieTalkieServer(options = {}) {
     });
 
     ws.on('close', () => {
-      // Ignore if superseded by reconnect socket or already handled by leave/close_room
+      // Ignore if superseded by reconnect socket or already handled by leave/kick/close_room
       const current = room.peers.get(peer.id);
       if (!current || current.ws !== ws) return;
       if (peer.explicitlyLeft) return;
@@ -686,6 +1048,7 @@ export function createWalkieTalkieServer(options = {}) {
     for (const room of rooms.values()) {
       clearRoomCleanupTimer(room);
       clearSpeakerTimers(room);
+      clearAllStaleLocations(room);
       for (const peer of room.peers.values()) {
         try {
           peer.ws.terminate();

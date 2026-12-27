@@ -33,6 +33,7 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     this.frameSamples = opts.frameSamples || 640;
     this.ratio = sampleRate / this.targetSampleRate;
     this.active = false;
+    this.noiseGateThreshold = 0;
     this.inputCursor = 0;
     this.prevSample = 0;
     this.frameBuf = new Uint8Array(this.frameSamples);
@@ -41,7 +42,8 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 
     this.port.onmessage = (event) => {
       const msg = event.data;
-      if (msg && msg.type === 'set-active') {
+      if (!msg) return;
+      if (msg.type === 'set-active') {
         const nextActive = Boolean(msg.active);
         if (nextActive && !this.active) {
           this.frameOffset = 0;
@@ -50,6 +52,8 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
           this.prevSample = 0;
         }
         this.active = nextActive;
+      } else if (msg.type === 'set-noise-gate') {
+        this.noiseGateThreshold = typeof msg.threshold === 'number' && msg.threshold > 0 ? msg.threshold : 0;
       }
     };
   }
@@ -75,8 +79,16 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 
       if (this.frameOffset >= this.frameSamples) {
         const rms = Math.sqrt(this.sumSquares / this.frameSamples);
-        const level = Math.min(255, Math.round(rms * 680));
-        const out = this.frameBuf.slice();
+        let out;
+        let level;
+        if (this.noiseGateThreshold > 0 && rms < this.noiseGateThreshold) {
+          out = new Uint8Array(this.frameSamples);
+          out.fill(0xff); // G.711 mu-law silence
+          level = 0;
+        } else {
+          out = this.frameBuf.slice();
+          level = Math.min(255, Math.round(rms * 680));
+        }
         this.port.postMessage({ buffer: out.buffer, level }, [out.buffer]);
         this.frameOffset = 0;
         this.sumSquares = 0;

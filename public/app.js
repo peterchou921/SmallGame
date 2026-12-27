@@ -1,6 +1,37 @@
-import { WalkieAudioEngine } from './audio-engine.js';
+import {
+  NOISE_GATE_OPTIONS,
+  ROGER_TONE_OPTIONS,
+  START_TONE_OPTIONS,
+  WalkieAudioEngine,
+} from './audio-engine.js';
+import {
+  RoomMapView,
+  calcBearingLabel,
+  calcDistanceMeters,
+  formatDistance,
+  formatSpeedKmh,
+} from './map-view.js';
 
-const NICKNAME_STORAGE_KEY = 'walkie_talkie_nickname';
+const STORAGE_KEYS = {
+  nickname: 'walkie_talkie_nickname',
+  startTone: 'walkie_talkie_start_tone',
+  rogerTone: 'walkie_talkie_roger_tone',
+  keepAwake: 'walkie_talkie_keep_awake',
+  talkMode: 'walkie_talkie_talk_mode',
+  beeps: 'walkie_talkie_beeps',
+  radioFilter: 'walkie_talkie_radio_filter',
+  receiveVolume: 'walkie_talkie_volume',
+  noiseGate: 'walkie_talkie_noise_gate',
+  autoReleaseMic: 'walkie_talkie_auto_release_mic',
+  hostPriority: 'walkie_talkie_host_priority',
+  mapTheme: 'walkie_talkie_map_theme',
+  activeSession: 'walkie_talkie_active_session',
+};
+
+const DEFAULT_START_TONE = 'classic_chirp';
+const DEFAULT_ROGER_TONE = 'motorola_mdc';
+const LOCATION_INTERVAL_MS = 10_000;
+const PING_INTERVAL_MS = 10_000;
 const BAR_COUNT = 16;
 
 const state = {
@@ -11,11 +42,14 @@ const state = {
   reconnectAttempt: 0,
   reconnectTimer: null,
   pingTimer: null,
+  lastPingMs: null,
 
   members: [],
   hostPeerId: null,
   maxMembers: 20,
-  speaker: null, // { peerId, nickname, startedAt? }
+  roomLocked: false,
+  waypoint: null, // { lat, lng, label, setBy, updatedAt }
+  speaker: null, // { peerId, nickname, startedAt?, startTone? }
 
   talkMode: 'hold', // 'hold' | 'toggle'
   pttPending: false,
@@ -27,12 +61,34 @@ const state = {
   busyFlashUntil: 0,
   busyMessage: '',
   busyTimerId: null,
+  micBadgeTimerId: null,
 
+  settingsOpen: false,
   pinRevealed: false,
   beepsEnabled: true,
   radioFilterEnabled: false,
   muted: false,
+  startTone: DEFAULT_START_TONE,
+  rogerTone: DEFAULT_ROGER_TONE,
+  receiveVolume: 1.0,
+  noiseGateLevel: 0,
+  autoReleaseMic: false,
+  hostPriority: false,
+  mapTheme: 'standard',
 
+  sharingLocation: false,
+  locationTimerId: null,
+  locationInFlight: false,
+  lastSentLocation: null,
+  mapOpen: false,
+  pickingWaypoint: false,
+  locations: new Map(), // peerId -> { peerId, nickname, isHost, lat, lng, accuracy, speed, heading, updatedAt, stale? }
+
+  quickTickerTimerId: null,
+  replaying: false,
+
+  keepScreenAwake: true,
+  wakeLockSupported: 'wakeLock' in navigator,
   wakeLock: null,
   meterLevel: 0,
   meterDecayId: null,
@@ -44,6 +100,7 @@ const audio = new WalkieAudioEngine();
 const els = {
   lobbyView: document.getElementById('lobbyView'),
   roomView: document.getElementById('roomView'),
+  settingsView: document.getElementById('settingsView'),
   inviteBanner: document.getElementById('inviteBanner'),
   inviteBannerTitle: document.getElementById('inviteBannerTitle'),
   inviteBannerSub: document.getElementById('inviteBannerSub'),
@@ -66,9 +123,17 @@ const els = {
 
   connDot: document.getElementById('connDot'),
   connText: document.getElementById('connText'),
+  settingsConnDot: document.getElementById('settingsConnDot'),
+  settingsConnText: document.getElementById('settingsConnText'),
+  pingBadge: document.getElementById('pingBadge'),
+  pingMsText: document.getElementById('pingMsText'),
+  awakeBadge: document.getElementById('awakeBadge'),
+  mutedBadge: document.getElementById('mutedBadge'),
+  lockedBadge: document.getElementById('lockedBadge'),
   roomIdBadge: document.getElementById('roomIdBadge'),
   roomNameDisplay: document.getElementById('roomNameDisplay'),
-  closeRoomBtn: document.getElementById('closeRoomBtn'),
+  openSettingsBtn: document.getElementById('openSettingsBtn'),
+  closeSettingsBtn: document.getElementById('closeSettingsBtn'),
   leaveRoomBtn: document.getElementById('leaveRoomBtn'),
 
   roomPinText: document.getElementById('roomPinText'),
@@ -81,24 +146,82 @@ const els = {
   lcdTimer: document.getElementById('lcdTimer'),
   lcdStatusMain: document.getElementById('lcdStatusMain'),
   lcdStatusSub: document.getElementById('lcdStatusSub'),
+  quickStatusTicker: document.getElementById('quickStatusTicker'),
   meterBars: document.getElementById('meterBars'),
+  replayClipBtn: document.getElementById('replayClipBtn'),
 
   pttBtn: document.getElementById('pttBtn'),
   pttLabel: document.getElementById('pttLabel'),
   pttHint: document.getElementById('pttHint'),
+  talkModeBadge: document.getElementById('talkModeBadge'),
+  quickChips: Array.from(document.querySelectorAll('.quick-chip')),
+
   modeHoldBtn: document.getElementById('modeHoldBtn'),
   modeToggleBtn: document.getElementById('modeToggleBtn'),
-
-  beepsToggleBtn: document.getElementById('beepsToggleBtn'),
-  filterToggleBtn: document.getElementById('filterToggleBtn'),
-  muteToggleBtn: document.getElementById('muteToggleBtn'),
+  volumeSlider: document.getElementById('volumeSlider'),
+  volumeValueText: document.getElementById('volumeValueText'),
+  muteToggleInput: document.getElementById('muteToggleInput'),
+  noiseGateSelect: document.getElementById('noiseGateSelect'),
+  autoReleaseMicToggle: document.getElementById('autoReleaseMicToggle'),
   micStatusBtn: document.getElementById('micStatusBtn'),
   micStatusText: document.getElementById('micStatusText'),
+
+  beepsToggleInput: document.getElementById('beepsToggleInput'),
+  startToneSelect: document.getElementById('startToneSelect'),
+  previewStartToneBtn: document.getElementById('previewStartToneBtn'),
+  rogerToneSelect: document.getElementById('rogerToneSelect'),
+  previewToneBtn: document.getElementById('previewToneBtn'),
+  filterToggleInput: document.getElementById('filterToggleInput'),
+
+  keepAwakeToggle: document.getElementById('keepAwakeToggle'),
+  wakeLockStatusText: document.getElementById('wakeLockStatusText'),
+
+  hostControlsGroup: document.getElementById('hostControlsGroup'),
+  lockRoomToggle: document.getElementById('lockRoomToggle'),
+  hostPriorityToggle: document.getElementById('hostPriorityToggle'),
+  closeRoomBtn: document.getElementById('closeRoomBtn'),
+
+  shareLocationToggle: document.getElementById('shareLocationToggle'),
+  locationStatusText: document.getElementById('locationStatusText'),
+  toggleMapBtn: document.getElementById('toggleMapBtn'),
+  mapSharingBadge: document.getElementById('mapSharingBadge'),
+  waypointBanner: document.getElementById('waypointBanner'),
+  waypointTitle: document.getElementById('waypointTitle'),
+  waypointSub: document.getElementById('waypointSub'),
+  focusWaypointBtn: document.getElementById('focusWaypointBtn'),
+  navWaypointLink: document.getElementById('navWaypointLink'),
+
+  mapPanel: document.getElementById('mapPanel'),
+  mapErrorBanner: document.getElementById('mapErrorBanner'),
+  mapPickHint: document.getElementById('mapPickHint'),
+  mapToolbarText: document.getElementById('mapToolbarText'),
+  mapThemeBtn: document.getElementById('mapThemeBtn'),
+  refreshLocationBtn: document.getElementById('refreshLocationBtn'),
+  fitMapBtn: document.getElementById('fitMapBtn'),
+  hostWaypointToolbar: document.getElementById('hostWaypointToolbar'),
+  setWaypointBtn: document.getElementById('setWaypointBtn'),
+  clearWaypointBtn: document.getElementById('clearWaypointBtn'),
+  leafletMapContainer: document.getElementById('leafletMapContainer'),
 
   memberCountBadge: document.getElementById('memberCountBadge'),
   membersList: document.getElementById('membersList'),
   toast: document.getElementById('toast'),
 };
+
+const mapView = new RoomMapView({
+  containerEl: els.leafletMapContainer,
+  errorEl: els.mapErrorBanner,
+  onMapPickWaypoint: ({ lat, lng }) => {
+    state.pickingWaypoint = false;
+    els.mapPickHint.classList.add('hidden');
+    els.setWaypointBtn.textContent = '🚩 設定集合點';
+    const rawLabel = window.prompt('輸入集合點名稱（例如：休息站、營地入口）', '集合點');
+    if (rawLabel === null) return;
+    const label = rawLabel.trim() || '集合點';
+    sendJson({ type: 'set_waypoint', lat, lng, label });
+    showToast(`已設定集合點「${label}」`);
+  },
+});
 
 const barElements = [];
 for (let i = 0; i < BAR_COUNT; i += 1) {
@@ -106,6 +229,76 @@ for (let i = 0; i < BAR_COUNT; i += 1) {
   bar.className = 'meter-bar';
   els.meterBars.appendChild(bar);
   barElements.push(bar);
+}
+
+// Local & session storage helpers
+function savePref(key, value) {
+  try {
+    localStorage.setItem(key, String(value));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function loadPref(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw !== null ? raw : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveBoolPref(key, value) {
+  savePref(key, value ? '1' : '0');
+}
+
+function loadBoolPref(key, fallback) {
+  const raw = loadPref(key, null);
+  if (raw === '1') return true;
+  if (raw === '0') return false;
+  return fallback;
+}
+
+function saveActiveSession(session) {
+  if (!session) return;
+  try {
+    // Never store PIN in sessionStorage; token is sufficient to resume on refresh
+    const safeSession = {
+      roomId: session.roomId,
+      roomName: session.roomName,
+      peerId: session.peerId,
+      nickname: session.nickname,
+      isHost: Boolean(session.isHost),
+      token: session.token,
+      maxTalkMs: session.maxTalkMs || 60_000,
+    };
+    sessionStorage.setItem(STORAGE_KEYS.activeSession, JSON.stringify(safeSession));
+  } catch {
+    // ignore
+  }
+}
+
+function loadActiveSession() {
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEYS.activeSession);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.roomId && parsed.token && parsed.peerId) {
+      return { ...parsed, pin: '' };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function clearActiveSession() {
+  try {
+    sessionStorage.removeItem(STORAGE_KEYS.activeSession);
+  } catch {
+    // ignore
+  }
 }
 
 function generateRandomPin() {
@@ -161,20 +354,14 @@ function formatDuration(ms) {
   return `${m}:${s}`;
 }
 
-function saveNickname(value) {
-  const cleaned = value.trim();
-  if (cleaned) {
-    try {
-      localStorage.setItem(NICKNAME_STORAGE_KEY, cleaned);
-    } catch {
-      // ignore storage errors
-    }
-  }
-}
-
-function loadNickname() {
+function formatClock(ts) {
   try {
-    return localStorage.getItem(NICKNAME_STORAGE_KEY) || '';
+    return new Date(ts).toLocaleTimeString('zh-TW', {
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
   } catch {
     return '';
   }
@@ -217,27 +404,116 @@ async function copyText(text) {
   return ok;
 }
 
+// Wake Lock management
+function updateWakeLockStatus(note = '') {
+  const active = Boolean(state.keepScreenAwake && state.wakeLock);
+  els.awakeBadge.classList.toggle('hidden', !active);
+  els.keepAwakeToggle.checked = state.keepScreenAwake;
+  els.keepAwakeToggle.setAttribute('aria-checked', String(state.keepScreenAwake));
+  els.keepAwakeToggle.disabled = !state.wakeLockSupported;
+  const label = els.keepAwakeToggle.closest('.switch-label');
+  if (label) label.classList.toggle('is-disabled', !state.wakeLockSupported);
+
+  if (!state.wakeLockSupported) {
+    els.wakeLockStatusText.textContent = '此瀏覽器不支援螢幕常亮';
+    return;
+  }
+  if (note) {
+    els.wakeLockStatusText.textContent = note;
+    return;
+  }
+  if (!state.keepScreenAwake) {
+    els.wakeLockStatusText.textContent = '已關閉 · 依系統設定休眠';
+  } else if (state.wakeLock) {
+    els.wakeLockStatusText.textContent = '已啟用 · 畫面將保持常亮';
+  } else {
+    els.wakeLockStatusText.textContent = '已開啟 · 返回對講畫面時自動啟用';
+  }
+}
+
 async function requestWakeLock() {
-  if (!('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
-  if (state.wakeLock) return;
+  if (!state.wakeLockSupported) {
+    updateWakeLockStatus();
+    return false;
+  }
+  if (!state.session || !state.keepScreenAwake || document.visibilityState !== 'visible') {
+    updateWakeLockStatus();
+    return false;
+  }
+  if (state.wakeLock) {
+    updateWakeLockStatus();
+    return true;
+  }
   try {
     const lock = await navigator.wakeLock.request('screen');
+    if (!state.keepScreenAwake || !state.session) {
+      lock.release().catch(() => {});
+      updateWakeLockStatus();
+      return false;
+    }
     state.wakeLock = lock;
     lock.addEventListener('release', () => {
-      if (state.wakeLock === lock) state.wakeLock = null;
+      if (state.wakeLock === lock) {
+        state.wakeLock = null;
+        updateWakeLockStatus();
+      }
     });
+    updateWakeLockStatus();
+    return true;
   } catch {
-    // ignore unsupported or denied wake lock
+    updateWakeLockStatus('瀏覽器暫時拒絕常亮（可能處於省電模式）');
+    return false;
   }
 }
 
 function releaseWakeLock() {
   if (state.wakeLock) {
-    state.wakeLock.release().catch(() => {});
+    const lock = state.wakeLock;
     state.wakeLock = null;
+    lock.release().catch(() => {});
+  }
+  updateWakeLockStatus();
+}
+
+async function setKeepScreenAwake(enabled) {
+  state.keepScreenAwake = Boolean(enabled);
+  saveBoolPref(STORAGE_KEYS.keepAwake, state.keepScreenAwake);
+  if (state.keepScreenAwake) {
+    const ok = await requestWakeLock();
+    showToast(ok ? '已開啟保持螢幕常亮' : '已記住常亮設定');
+  } else {
+    releaseWakeLock();
+    showToast('已關閉螢幕常亮，將依系統設定休眠');
   }
 }
 
+// Settings navigation
+function openSettings() {
+  if (!state.session) return;
+  if (state.txActive || state.pttPending) {
+    stopLocalTransmit({ notifyServer: true, playBeep: false });
+  }
+  state.pointerDownId = null;
+  state.spaceHeld = false;
+  state.settingsOpen = true;
+  els.roomView.classList.add('hidden');
+  els.settingsView.classList.remove('hidden');
+  renderRoomState();
+}
+
+function closeSettings() {
+  state.settingsOpen = false;
+  els.settingsView.classList.add('hidden');
+  if (state.session) {
+    els.roomView.classList.remove('hidden');
+    renderRoomState();
+    if (state.mapOpen) {
+      mapView.invalidateSize();
+    }
+  }
+}
+
+// Audio visualizer & replay controls
 function updateMeter(level) {
   state.meterLevel = Math.max(0, Math.min(255, level));
   renderMeterBars();
@@ -246,9 +522,10 @@ function updateMeter(level) {
 function renderMeterBars() {
   const normalized = state.meterLevel / 255;
   const activeCount = Math.round(normalized * BAR_COUNT);
+  const active = state.txActive || isRemoteSpeaking() || state.replaying;
   for (let i = 0; i < BAR_COUNT; i += 1) {
     const bar = barElements[i];
-    const lit = i < activeCount && (state.txActive || isRemoteSpeaking());
+    const lit = i < activeCount && active;
     bar.classList.toggle('lit', lit);
     if (lit) {
       const wave = 0.65 + 0.35 * Math.sin(Date.now() / 80 + i * 0.7);
@@ -277,17 +554,59 @@ function stopMeterDecayLoop() {
   }
 }
 
-function isSelfSpeaking() {
-  return Boolean(state.txActive || (state.speaker && state.session && state.speaker.peerId === state.session.peerId));
+function updateReplayButton() {
+  const info = audio.getLastClipInfo();
+  if (!info) {
+    els.replayClipBtn.classList.add('hidden');
+    els.replayClipBtn.classList.remove('is-playing');
+    return;
+  }
+  els.replayClipBtn.classList.remove('hidden');
+  els.replayClipBtn.classList.toggle('is-playing', state.replaying);
+  els.replayClipBtn.textContent = state.replaying
+    ? '■ 停止重聽'
+    : `↺ 重聽上一句（${info.speakerName} · ${info.durationSec}s）`;
+}
+
+function updatePingUi() {
+  if (!state.connected || state.lastPingMs === null) {
+    els.pingBadge.classList.add('hidden');
+    return;
+  }
+  const ms = state.lastPingMs;
+  els.pingBadge.classList.remove('hidden', 'good', 'fair', 'poor');
+  if (ms < 100) {
+    els.pingBadge.classList.add('good');
+  } else if (ms < 280) {
+    els.pingBadge.classList.add('fair');
+  } else {
+    els.pingBadge.classList.add('poor');
+  }
+  els.pingMsText.textContent = `${ms}ms`;
+}
+
+function showQuickStatusTicker(nickname, text) {
+  els.quickStatusTicker.textContent = `${nickname}：${text}`;
+  els.quickStatusTicker.classList.remove('hidden');
+  clearTimeout(state.quickTickerTimerId);
+  state.quickTickerTimerId = setTimeout(() => {
+    els.quickStatusTicker.classList.add('hidden');
+  }, 4500);
 }
 
 function isRemoteSpeaking() {
   return Boolean(state.speaker && state.session && state.speaker.peerId !== state.session.peerId);
 }
 
+function getSelfLocation() {
+  if (!state.session) return null;
+  return state.locations.get(state.session.peerId) || state.lastSentLocation || null;
+}
+
 function updatePinDisplay() {
   if (!state.session) return;
-  els.roomPinText.textContent = state.pinRevealed ? state.session.pin : '••••••';
+  const pin = state.session.pin || '';
+  els.roomPinText.textContent = state.pinRevealed ? (pin || '------') : '••••••';
   els.togglePinBtn.setAttribute('aria-label', state.pinRevealed ? '隱藏密碼' : '顯示密碼');
 }
 
@@ -326,20 +645,293 @@ function syncTxTimerInterval() {
   updateTimerText();
 }
 
+// Map & location helpers
+function showMapError(message) {
+  mapView.showError(message);
+  if (message) {
+    els.mapPanel.classList.remove('hidden');
+  }
+}
+
+function updateWaypointBanner() {
+  const wp = state.waypoint;
+  const isHost = Boolean(state.session && state.hostPeerId === state.session.peerId);
+  els.clearWaypointBtn.classList.toggle('hidden', !(isHost && wp));
+
+  if (!wp) {
+    els.waypointBanner.classList.add('hidden');
+    return;
+  }
+  els.waypointBanner.classList.remove('hidden');
+  els.waypointTitle.textContent = `🚩 ${wp.label || '集合點'}`;
+
+  const selfLoc = getSelfLocation();
+  if (selfLoc && Number.isFinite(selfLoc.lat) && Number.isFinite(selfLoc.lng)) {
+    const dist = calcDistanceMeters(selfLoc.lat, selfLoc.lng, wp.lat, wp.lng);
+    const bearing = calcBearingLabel(selfLoc.lat, selfLoc.lng, wp.lat, wp.lng);
+    els.waypointSub.textContent = `距離你 ${formatDistance(dist)}（往${bearing}） · ${wp.setBy || '房主'}設定`;
+  } else {
+    els.waypointSub.textContent = `由 ${wp.setBy || '房主'}設定`;
+  }
+  els.navWaypointLink.href = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${wp.lat},${wp.lng}`)}`;
+}
+
+function updateLocationSummary() {
+  let liveCount = 0;
+  let staleCount = 0;
+  for (const loc of state.locations.values()) {
+    if (loc.stale) staleCount += 1;
+    else liveCount += 1;
+  }
+  const totalCount = liveCount + staleCount;
+
+  els.mapSharingBadge.textContent = String(totalCount);
+  els.mapSharingBadge.classList.toggle('hidden', totalCount === 0);
+
+  const toggleTextSpan = els.toggleMapBtn.querySelector('span');
+  if (toggleTextSpan) {
+    toggleTextSpan.textContent = state.mapOpen ? '🗺 收合地圖' : '🗺 開啟地圖';
+  }
+
+  if (totalCount === 0) {
+    els.mapToolbarText.textContent = '尚無成員分享位置';
+  } else if (staleCount > 0) {
+    els.mapToolbarText.textContent = `${liveCount} 人即時 · ${staleCount} 人離線暫存`;
+  } else {
+    els.mapToolbarText.textContent = `目前有 ${liveCount} 位成員分享位置`;
+  }
+
+  els.mapThemeBtn.textContent = state.mapTheme === 'dark' ? '☀️ 標準' : '🌙 深色';
+  els.refreshLocationBtn.classList.toggle('hidden', !state.sharingLocation);
+  els.shareLocationToggle.checked = state.sharingLocation;
+  els.shareLocationToggle.setAttribute('aria-checked', String(state.sharingLocation));
+
+  const isHost = Boolean(state.session && state.hostPeerId === state.session.peerId);
+  els.hostWaypointToolbar.classList.toggle('hidden', !isHost);
+  updateWaypointBanner();
+}
+
+function syncAllLocationsToMap() {
+  if (!mapView.initialized) return;
+  const selfId = state.session?.peerId || null;
+  const speakerId = state.speaker?.peerId || null;
+  const selfLoc = getSelfLocation();
+  for (const loc of state.locations.values()) {
+    mapView.upsertLocation(loc, {
+      isSelf: loc.peerId === selfId,
+      isSpeaking: loc.peerId === speakerId,
+      selfLoc,
+    });
+  }
+  mapView.setSpeaker(speakerId);
+  mapView.setWaypoint(state.waypoint, { selfLoc });
+}
+
+function openMapPanel({ fit = false } = {}) {
+  state.mapOpen = true;
+  els.mapPanel.classList.remove('hidden');
+  updateLocationSummary();
+  const ok = mapView.ensureInitialized();
+  if (ok) {
+    mapView.setTheme(state.mapTheme);
+    syncAllLocationsToMap();
+    if (fit && (state.locations.size > 0 || state.waypoint)) {
+      mapView.fitAll();
+    }
+  }
+  return ok;
+}
+
+function closeMapPanel() {
+  state.mapOpen = false;
+  state.pickingWaypoint = false;
+  els.mapPickHint.classList.add('hidden');
+  els.setWaypointBtn.textContent = '🚩 設定集合點';
+  mapView.setPickWaypointMode(false);
+  els.mapPanel.classList.add('hidden');
+  updateLocationSummary();
+}
+
+function focusMemberOnMap(peerId) {
+  if (!state.locations.has(peerId)) {
+    showToast('此成員目前未分享位置');
+    return;
+  }
+  const ok = openMapPanel();
+  if (ok) {
+    mapView.focusPeer(peerId);
+  }
+}
+
+function describeGeoError(err) {
+  if (!err) return '無法取得目前位置，請確認裝置定位已開啟。';
+  if (err.code === 1) return '定位權限被拒絕，請在瀏覽器設定中允許位置權限。';
+  if (err.code === 2) return '暫時無法偵測到 GPS 或網路位置資訊。';
+  if (err.code === 3) return '取得位置逾時，請移動到訊號較佳的位置後重試。';
+  return '無法取得目前位置，請稍後再試。';
+}
+
+function sendCurrentLocationPayload(loc) {
+  if (!state.connected) return;
+  sendJson({
+    type: 'location_update',
+    lat: loc.lat,
+    lng: loc.lng,
+    accuracy: loc.accuracy,
+    speed: loc.speed,
+    heading: loc.heading,
+  });
+}
+
+function fetchAndSendLocation({ isInitial = false } = {}) {
+  if (state.locationInFlight || !navigator.geolocation) {
+    return Promise.resolve(false);
+  }
+  state.locationInFlight = true;
+  if (isInitial) {
+    els.locationStatusText.textContent = '正在取得定位中…';
+  }
+
+  return new Promise((resolve) => {
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        state.locationInFlight = false;
+        if (!state.sharingLocation && !isInitial) {
+          resolve(false);
+          return;
+        }
+        const loc = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy * 10) / 10 : null,
+          speed: Number.isFinite(pos.coords.speed) && pos.coords.speed >= 0 ? Math.round(pos.coords.speed * 10) / 10 : null,
+          heading: Number.isFinite(pos.coords.heading) && pos.coords.heading >= 0 && pos.coords.heading <= 360 ? Math.round(pos.coords.heading) : null,
+          updatedAt: Date.now(),
+          stale: false,
+        };
+        state.lastSentLocation = loc;
+        state.sharingLocation = true;
+        mapView.showError('');
+
+        const accText = Number.isFinite(loc.accuracy) ? ` · ±${Math.round(loc.accuracy)}m` : '';
+        const speedText = formatSpeedKmh(loc.speed);
+        const speedSuffix = speedText ? ` · ${speedText}` : '';
+        els.locationStatusText.textContent = `分享中 · ${formatClock(loc.updatedAt)} 更新${accText}${speedSuffix}`;
+        sendCurrentLocationPayload(loc);
+
+        if (state.session) {
+          const selfLoc = {
+            peerId: state.session.peerId,
+            nickname: state.session.nickname,
+            isHost: state.hostPeerId === state.session.peerId,
+            ...loc,
+          };
+          state.locations.set(selfLoc.peerId, selfLoc);
+          if (mapView.initialized) {
+            syncAllLocationsToMap();
+          }
+        }
+        updateLocationSummary();
+        renderMembers();
+
+        if (isInitial) {
+          openMapPanel({ fit: state.locations.size === 1 && !state.waypoint });
+          showToast('已開啟位置分享，每 10 秒自動更新');
+        }
+        resolve(true);
+      },
+      (err) => {
+        state.locationInFlight = false;
+        const msg = describeGeoError(err);
+        if (isInitial) {
+          stopLocationSharing({ notifyServer: false, silent: true });
+          els.locationStatusText.textContent = '未開啟 · 每 10 秒更新，僅房間成員可見';
+          showMapError(msg);
+          showToast(msg, 3200);
+        } else {
+          els.locationStatusText.textContent = '定位更新失敗，將於下個週期重試';
+        }
+        resolve(false);
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 10_000,
+        maximumAge: 5_000,
+      },
+    );
+  });
+}
+
+async function startLocationSharing() {
+  if (!state.session) return;
+  if (!navigator.geolocation) {
+    const msg = '此瀏覽器不支援定位功能。';
+    els.shareLocationToggle.checked = false;
+    els.shareLocationToggle.setAttribute('aria-checked', 'false');
+    showMapError(msg);
+    showToast(msg, 3000);
+    return;
+  }
+
+  state.sharingLocation = true;
+  updateLocationSummary();
+  const ok = await fetchAndSendLocation({ isInitial: true });
+  if (!ok || !state.sharingLocation) return;
+
+  clearInterval(state.locationTimerId);
+  state.locationTimerId = setInterval(() => {
+    if (state.sharingLocation && state.session) {
+      fetchAndSendLocation({ isInitial: false });
+    }
+  }, LOCATION_INTERVAL_MS);
+}
+
+function stopLocationSharing({ notifyServer = true, silent = false } = {}) {
+  const wasSharing = state.sharingLocation || Boolean(state.lastSentLocation);
+  state.sharingLocation = false;
+  state.locationInFlight = false;
+  state.lastSentLocation = null;
+  clearInterval(state.locationTimerId);
+  state.locationTimerId = null;
+
+  if (state.session) {
+    state.locations.delete(state.session.peerId);
+    mapView.removeLocation(state.session.peerId);
+  }
+  if (notifyServer && wasSharing) {
+    sendJson({ type: 'location_clear' });
+  }
+  els.locationStatusText.textContent = wasSharing
+    ? '已關閉位置分享'
+    : '未開啟 · 每 10 秒更新，僅房間成員可見';
+  updateLocationSummary();
+  renderMembers();
+  if (!silent && wasSharing) {
+    showToast('已停止分享位置');
+  }
+}
+
 function renderMembers() {
   els.memberCountBadge.textContent = `${state.members.length} / ${state.maxMembers}`;
   els.membersList.replaceChildren();
+  const amHost = Boolean(state.session && state.hostPeerId === state.session.peerId);
+  const selfLoc = getSelfLocation();
 
   for (const member of state.members) {
     const isSelf = state.session && member.peerId === state.session.peerId;
     const isSpeaker = state.speaker && state.speaker.peerId === member.peerId;
+    const loc = state.locations.get(member.peerId) || null;
+    const hasLocation = Boolean(member.sharingLocation || loc);
 
     const li = document.createElement('li');
-    li.className = 'member-item';
+    li.className = 'member-item member-item-wrap';
     if (isSpeaker) {
       li.classList.add('speaking');
       if (isSelf) li.classList.add('self');
     }
+
+    const topRow = document.createElement('div');
+    topRow.className = 'member-main-row';
 
     const left = document.createElement('div');
     left.className = 'member-left';
@@ -351,6 +943,25 @@ function renderMembers() {
 
     const tags = document.createElement('div');
     tags.className = 'member-tags';
+
+    if (hasLocation) {
+      const locBtn = document.createElement('button');
+      locBtn.type = 'button';
+      locBtn.className = loc?.stale ? 'loc-pill-btn stale' : 'loc-pill-btn';
+      const parts = [];
+      if (loc?.stale) {
+        parts.push('最後位置');
+      } else if (!isSelf && selfLoc && loc && Number.isFinite(loc.lat) && Number.isFinite(loc.lng)) {
+        parts.push(formatDistance(calcDistanceMeters(selfLoc.lat, selfLoc.lng, loc.lat, loc.lng)));
+      } else {
+        parts.push('位置');
+      }
+      const spd = loc && !loc.stale ? formatSpeedKmh(loc.speed) : '';
+      if (spd) parts.push(spd);
+      locBtn.textContent = `📍 ${parts.join(' · ')}`;
+      locBtn.addEventListener('click', () => focusMemberOnMap(member.peerId));
+      tags.appendChild(locBtn);
+    }
 
     if (member.peerId === state.hostPeerId) {
       const hostTag = document.createElement('span');
@@ -366,8 +977,35 @@ function renderMembers() {
       tags.appendChild(spkTag);
     }
 
-    li.appendChild(left);
-    li.appendChild(tags);
+    topRow.append(left, tags);
+    li.appendChild(topRow);
+
+    if (amHost && !isSelf) {
+      const hostRow = document.createElement('div');
+      hostRow.className = 'member-host-actions';
+
+      const transferBtn = document.createElement('button');
+      transferBtn.type = 'button';
+      transferBtn.className = 'member-host-btn';
+      transferBtn.textContent = '移交房主';
+      transferBtn.addEventListener('click', () => {
+        if (!window.confirm(`確定要將房主權限移交給「${member.nickname}」嗎？`)) return;
+        sendJson({ type: 'transfer_host', targetPeerId: member.peerId });
+      });
+
+      const kickBtn = document.createElement('button');
+      kickBtn.type = 'button';
+      kickBtn.className = 'member-host-btn danger';
+      kickBtn.textContent = '移出';
+      kickBtn.addEventListener('click', () => {
+        if (!window.confirm(`確定要將「${member.nickname}」移出房間嗎？`)) return;
+        sendJson({ type: 'kick_peer', targetPeerId: member.peerId });
+      });
+
+      hostRow.append(transferBtn, kickBtn);
+      li.appendChild(hostRow);
+    }
+
     els.membersList.appendChild(li);
   }
 }
@@ -379,11 +1017,26 @@ function renderRoomState() {
   els.roomIdBadge.textContent = state.session.roomId;
 
   const isHost = state.hostPeerId === state.session.peerId;
-  els.closeRoomBtn.classList.toggle('hidden', !isHost);
+  els.hostControlsGroup.classList.toggle('hidden', !isHost);
+  els.hostWaypointToolbar.classList.toggle('hidden', !isHost);
 
+  const connLabel = state.connected ? '已連線' : '重連中…';
+  const isOffline = !state.connected && state.reconnectAttempt > 0;
   els.connDot.classList.toggle('online', state.connected);
-  els.connDot.classList.toggle('offline', !state.connected && state.reconnectAttempt > 0);
-  els.connText.textContent = state.connected ? '已連線' : '重連中…';
+  els.connDot.classList.toggle('offline', isOffline);
+  els.connText.textContent = connLabel;
+  els.settingsConnDot.classList.toggle('online', state.connected);
+  els.settingsConnDot.classList.toggle('offline', isOffline);
+  els.settingsConnText.textContent = connLabel;
+
+  els.mutedBadge.classList.toggle('hidden', !state.muted);
+  els.lockedBadge.classList.toggle('hidden', !state.roomLocked);
+  els.lockRoomToggle.checked = state.roomLocked;
+  els.lockRoomToggle.setAttribute('aria-checked', String(state.roomLocked));
+  els.hostPriorityToggle.checked = state.hostPriority;
+  els.hostPriorityToggle.setAttribute('aria-checked', String(state.hostPriority));
+
+  updatePingUi();
 
   const now = Date.now();
   const showBusy = now < state.busyFlashUntil;
@@ -408,8 +1061,10 @@ function renderRoomState() {
     els.pttBtn.classList.add('state-rx');
     els.lcdModeTag.textContent = 'RX · 接收中';
     els.lcdStatusMain.textContent = `${state.speaker.nickname} 正在發話`;
-    els.lcdStatusSub.textContent = state.muted ? '目前已開啟收聽靜音' : '請等待對方講完再按下發話';
-    els.pttLabel.textContent = '頻道使用中';
+    els.lcdStatusSub.textContent = state.muted
+      ? '目前已開啟收聽靜音'
+      : (isHost && state.hostPriority ? '已開啟房主插話優先權，按下可直接插話' : '請等待對方講完再按下發話');
+    els.pttLabel.textContent = isHost && state.hostPriority ? '優先插話' : '頻道使用中';
     els.pttHint.textContent = `${state.speaker.nickname} 發話中`;
   } else if (showBusy) {
     els.lcdScreen.classList.add('state-busy');
@@ -437,14 +1092,31 @@ function renderRoomState() {
     els.pttHint.textContent = state.talkMode === 'hold' ? '放開結束 · 支援空白鍵' : '點擊開始 / 結束';
   }
 
+  els.talkModeBadge.textContent = state.talkMode === 'hold'
+    ? '目前模式：按住說話 (PTT)'
+    : '目前模式：點擊鎖定開麥';
+
   els.modeHoldBtn.classList.toggle('active', state.talkMode === 'hold');
   els.modeToggleBtn.classList.toggle('active', state.talkMode === 'toggle');
-  els.beepsToggleBtn.classList.toggle('active', state.beepsEnabled);
-  els.filterToggleBtn.classList.toggle('active', state.radioFilterEnabled);
-  els.muteToggleBtn.classList.toggle('muted-active', state.muted);
 
+  const volPct = Math.round(state.receiveVolume * 100);
+  els.volumeSlider.value = String(volPct);
+  els.volumeValueText.textContent = `${volPct}%`;
+
+  els.beepsToggleInput.checked = state.beepsEnabled;
+  els.beepsToggleInput.setAttribute('aria-checked', String(state.beepsEnabled));
+  els.filterToggleInput.checked = state.radioFilterEnabled;
+  els.filterToggleInput.setAttribute('aria-checked', String(state.radioFilterEnabled));
+  els.muteToggleInput.checked = state.muted;
+  els.muteToggleInput.setAttribute('aria-checked', String(state.muted));
+  els.autoReleaseMicToggle.checked = state.autoReleaseMic;
+  els.autoReleaseMicToggle.setAttribute('aria-checked', String(state.autoReleaseMic));
+
+  updateWakeLockStatus();
   updatePinDisplay();
   updateMicStatus();
+  updateReplayButton();
+  updateLocationSummary();
   renderMembers();
   syncTxTimerInterval();
   renderMeterBars();
@@ -454,6 +1126,10 @@ function sendJson(payload) {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) {
     state.ws.send(JSON.stringify(payload));
   }
+}
+
+function sendPing() {
+  sendJson({ type: 'ping', clientTs: Date.now() });
 }
 
 function flashBusy(message) {
@@ -476,11 +1152,14 @@ function stopLocalTransmit({ notifyServer = true, playBeep = false } = {}) {
   if (wasActive || wasPending) {
     updateMeter(0);
   }
-  if (notifyServer && (wasActive || wasPending)) {
-    sendJson({ type: 'ptt_end' });
+  if (state.autoReleaseMic) {
+    clearTimeout(state.micBadgeTimerId);
+    state.micBadgeTimerId = setTimeout(updateMicStatus, 3250);
   }
-  if (playBeep && wasActive) {
-    audio.playRogerBeep();
+  if (notifyServer && (wasActive || wasPending)) {
+    sendJson({ type: 'ptt_end', rogerTone: state.rogerTone });
+  } else if (playBeep && wasActive) {
+    audio.playRogerBeep(state.rogerTone);
   }
   renderRoomState();
 }
@@ -492,7 +1171,10 @@ async function beginPttRequest(triggerType) {
   }
   if (state.txActive || state.pttPending) return;
 
-  if (isRemoteSpeaking()) {
+  const isHost = state.hostPeerId === state.session.peerId;
+  const allowPriority = Boolean(isHost && state.hostPriority);
+
+  if (isRemoteSpeaking() && !allowPriority) {
     audio.playBusyBeep();
     vibrate([35, 35, 35]);
     flashBusy(`目前由 ${state.speaker.nickname} 發話中`);
@@ -506,6 +1188,12 @@ async function beginPttRequest(triggerType) {
     return;
   }
 
+  if (state.replaying) {
+    audio.stopReplay();
+    state.replaying = false;
+    updateReplayButton();
+  }
+
   if (!audio.hasMicPermission()) {
     try {
       await audio.ensureMicrophone();
@@ -515,7 +1203,6 @@ async function beginPttRequest(triggerType) {
       return;
     }
 
-    // If user released button/key during permission prompt in hold mode, avoid getting stuck transmitting
     if (state.talkMode === 'hold') {
       const stillHeld = (triggerType === 'pointer' && state.pointerDownId !== null) || (triggerType === 'key' && state.spaceHeld);
       if (!stillHeld) {
@@ -527,14 +1214,18 @@ async function beginPttRequest(triggerType) {
 
   state.pttPending = true;
   renderRoomState();
-  sendJson({ type: 'ptt_start' });
+  sendJson({
+    type: 'ptt_start',
+    startTone: state.startTone,
+    rogerTone: state.rogerTone,
+    priority: allowPriority,
+  });
 }
 
 function handlePttGranted(msg) {
-  // If user already released in hold mode while waiting for server response, immediately release floor
   if (state.talkMode === 'hold' && state.pointerDownId === null && !state.spaceHeld) {
     state.pttPending = false;
-    sendJson({ type: 'ptt_end' });
+    sendJson({ type: 'ptt_end', rogerTone: state.rogerTone });
     renderRoomState();
     return;
   }
@@ -547,9 +1238,11 @@ function handlePttGranted(msg) {
       peerId: state.session.peerId,
       nickname: state.session.nickname,
       startedAt: msg.startedAt || state.txStartedAt,
+      startTone: msg.startTone || state.startTone,
     };
+    mapView.setSpeaker(state.session.peerId);
   }
-  audio.playPttStartBeep();
+  audio.playPttStartBeep(msg.startTone || state.startTone);
   vibrate(25);
   audio.startTransmit((packetBuffer, level) => {
     if (state.ws && state.ws.readyState === WebSocket.OPEN && state.txActive) {
@@ -582,15 +1275,27 @@ function connectWebSocket() {
     state.connected = true;
     state.reconnectAttempt = 0;
     clearInterval(state.pingTimer);
-    state.pingTimer = setInterval(() => {
-      sendJson({ type: 'ping' });
-    }, 20_000);
+    sendPing();
+    state.pingTimer = setInterval(sendPing, PING_INTERVAL_MS);
+    if (state.sharingLocation) {
+      if (state.lastSentLocation) {
+        sendCurrentLocationPayload(state.lastSentLocation);
+      } else {
+        fetchAndSendLocation({ isInitial: false });
+      }
+    }
     renderRoomState();
   });
 
   ws.addEventListener('message', (event) => {
     if (state.ws !== ws) return;
     if (event.data instanceof ArrayBuffer) {
+      if (state.replaying) {
+        audio.stopReplay();
+        state.replaying = false;
+        updateReplayButton();
+      }
+      audio.appendClipFrame(event.data);
       const level = audio.playFrame(event.data);
       updateMeter(level);
       return;
@@ -609,11 +1314,37 @@ function connectWebSocket() {
         state.session.roomName = msg.roomName || state.session.roomName;
         if (msg.pin) state.session.pin = msg.pin;
         if (msg.maxTalkMs) state.session.maxTalkMs = msg.maxTalkMs;
+        if (msg.self) {
+          state.session.nickname = msg.self.nickname || state.session.nickname;
+          state.session.isHost = Boolean(msg.self.isHost);
+        }
         state.hostPeerId = msg.hostPeerId || null;
+        state.roomLocked = Boolean(msg.locked);
+        state.waypoint = msg.waypoint || null;
         state.maxMembers = msg.maxMembers || 20;
         state.members = Array.isArray(msg.members) ? msg.members : [];
         state.speaker = msg.speaker || null;
+        state.locations.clear();
+        if (Array.isArray(msg.locations)) {
+          for (const loc of msg.locations) {
+            if (loc && loc.peerId) {
+              state.locations.set(loc.peerId, loc);
+            }
+          }
+        }
+        saveActiveSession(state.session);
+        if (mapView.initialized) {
+          mapView.clearAll();
+          syncAllLocationsToMap();
+        }
         renderRoomState();
+        break;
+
+      case 'pong':
+        if (typeof msg.clientTs === 'number' && Number.isFinite(msg.clientTs)) {
+          state.lastPingMs = Math.max(1, Date.now() - msg.clientTs);
+          updatePingUi();
+        }
         break;
 
       case 'members_update':
@@ -621,6 +1352,73 @@ function connectWebSocket() {
         if (msg.hostPeerId) state.hostPeerId = msg.hostPeerId;
         if (msg.maxMembers) state.maxMembers = msg.maxMembers;
         renderRoomState();
+        break;
+
+      case 'room_meta_update':
+        if (typeof msg.locked === 'boolean') {
+          state.roomLocked = msg.locked;
+          showToast(state.roomLocked ? '房主已鎖定房間，暫停新成員加入' : '房主已解鎖房間');
+          renderRoomState();
+        }
+        break;
+
+      case 'host_changed':
+        if (msg.hostPeerId) {
+          state.hostPeerId = msg.hostPeerId;
+          const amNewHost = Boolean(state.session && state.session.peerId === msg.hostPeerId);
+          showToast(amNewHost ? '你現在是本房間的房主' : `房主已移交給「${msg.hostNickname || '成員'}」`, 3000);
+          renderRoomState();
+        }
+        break;
+
+      case 'waypoint_updated':
+        state.waypoint = msg.waypoint || null;
+        if (mapView.initialized) {
+          mapView.setWaypoint(state.waypoint, { selfLoc: getSelfLocation() });
+        }
+        updateLocationSummary();
+        if (state.waypoint) {
+          showToast(`集合點已更新：${state.waypoint.label}`, 3000);
+        }
+        break;
+
+      case 'quick_status':
+        showQuickStatusTicker(msg.nickname || '成員', msg.text || '');
+        if (!state.session || msg.peerId !== state.session.peerId) {
+          audio.playStatusChime();
+          vibrate(15);
+        }
+        break;
+
+      case 'location_updated':
+        if (msg.location && msg.location.peerId) {
+          state.locations.set(msg.location.peerId, { ...msg.location, stale: false });
+          if (mapView.initialized) {
+            syncAllLocationsToMap();
+          }
+          updateLocationSummary();
+          renderMembers();
+        }
+        break;
+
+      case 'location_stale':
+        if (msg.location && msg.location.peerId) {
+          state.locations.set(msg.location.peerId, { ...msg.location, stale: true });
+          if (mapView.initialized) {
+            syncAllLocationsToMap();
+          }
+          updateLocationSummary();
+          renderMembers();
+        }
+        break;
+
+      case 'location_removed':
+        if (msg.peerId) {
+          state.locations.delete(msg.peerId);
+          mapView.removeLocation(msg.peerId);
+          updateLocationSummary();
+          renderMembers();
+        }
         break;
 
       case 'ptt_granted':
@@ -632,9 +1430,14 @@ function connectWebSocket() {
           peerId: msg.speaker.peerId,
           nickname: msg.speaker.nickname,
           startedAt: msg.startedAt || Date.now(),
+          startTone: msg.startTone || 'classic_chirp',
         };
+        mapView.setSpeaker(msg.speaker.peerId);
         if (state.session && msg.speaker.peerId !== state.session.peerId) {
           audio.resetPlayback();
+          audio.beginClipCapture(msg.speaker.nickname);
+          audio.playPttStartBeep(msg.startTone || 'classic_chirp');
+          state.replaying = false;
         }
         renderRoomState();
         break;
@@ -642,17 +1445,25 @@ function connectWebSocket() {
       case 'floor_released': {
         const wasSelf = state.session && msg.previousSpeaker?.peerId === state.session.peerId;
         const wasTx = state.txActive;
+        const toneId = msg.rogerTone || state.rogerTone;
         state.speaker = null;
+        mapView.setSpeaker(null);
         if (wasSelf && (state.txActive || state.pttPending)) {
-          stopLocalTransmit({ notifyServer: false, playBeep: wasTx });
+          stopLocalTransmit({ notifyServer: false, playBeep: false });
+          if (wasTx) {
+            audio.playRogerBeep(toneId);
+          }
           if (msg.reason === 'timeout') {
             showToast('已達單次 60 秒上限，自動結束發話');
           } else if (msg.reason === 'silence') {
             showToast('偵測不到音訊輸入，已自動釋放麥克風');
+          } else if (msg.reason === 'preempted') {
+            showToast(`已被房主「${msg.preemptedBy || ''}」優先插話中斷`, 3200);
           }
         } else {
+          audio.playRogerBeep(toneId);
           if (!wasSelf) {
-            audio.playRogerBeep();
+            audio.finishClipCapture();
             audio.resetPlayback();
           }
           updateMeter(0);
@@ -666,6 +1477,10 @@ function connectWebSocket() {
         audio.playBusyBeep();
         vibrate([35, 35, 35]);
         flashBusy(`目前由 ${msg.speaker?.nickname || '其他成員'} 發話中`);
+        break;
+
+      case 'kicked':
+        exitToLobby(msg.reason || '你已被房主移出房間');
         break;
 
       case 'room_closed':
@@ -685,6 +1500,7 @@ function connectWebSocket() {
     if (state.ws !== ws) return;
     state.ws = null;
     state.connected = false;
+    state.lastPingMs = null;
     clearInterval(state.pingTimer);
     state.pingTimer = null;
 
@@ -692,6 +1508,7 @@ function connectWebSocket() {
       stopLocalTransmit({ notifyServer: false, playBeep: false });
     }
     state.speaker = null;
+    mapView.setSpeaker(null);
 
     if (state.intentionalLeave) return;
 
@@ -705,6 +1522,10 @@ function connectWebSocket() {
     }
     if (event.code === 4004) {
       exitToLobby('此房間人數已滿');
+      return;
+    }
+    if (event.code === 4005) {
+      exitToLobby('你已被房主移出房間');
       return;
     }
     if (event.code === 4002) {
@@ -723,14 +1544,34 @@ function enterRoom(session) {
   state.session = session;
   state.intentionalLeave = false;
   state.reconnectAttempt = 0;
+  state.lastPingMs = null;
   state.pinRevealed = false;
   state.speaker = null;
   state.members = [];
+  state.roomLocked = false;
+  state.waypoint = null;
   state.hostPeerId = session.isHost ? session.peerId : null;
   state.txActive = false;
   state.pttPending = false;
+  state.replaying = false;
+  audio.clearLastClip();
+  els.quickStatusTicker.classList.add('hidden');
+  state.locations.clear();
+  state.sharingLocation = false;
+  state.locationInFlight = false;
+  state.lastSentLocation = null;
+  clearInterval(state.locationTimerId);
+  state.locationTimerId = null;
+  mapView.clearAll();
+  mapView.showError('');
+  closeMapPanel();
+  els.locationStatusText.textContent = '未開啟 · 每 10 秒更新，僅房間成員可見';
+  updateLocationSummary();
+  saveActiveSession(session);
 
+  state.settingsOpen = false;
   els.lobbyView.classList.add('hidden');
+  els.settingsView.classList.add('hidden');
   els.roomView.classList.remove('hidden');
 
   const url = new URL(window.location.href);
@@ -745,11 +1586,26 @@ function enterRoom(session) {
 
 function exitToLobby(toastMessage = '') {
   state.intentionalLeave = true;
+  state.settingsOpen = false;
+  clearActiveSession();
   clearTimeout(state.reconnectTimer);
   state.reconnectTimer = null;
   clearInterval(state.pingTimer);
   state.pingTimer = null;
+  clearTimeout(state.micBadgeTimerId);
+  state.micBadgeTimerId = null;
+  clearTimeout(state.quickTickerTimerId);
+  state.quickTickerTimerId = null;
   stopLocalTransmit({ notifyServer: false, playBeep: false });
+  stopLocationSharing({ notifyServer: false, silent: true });
+  state.locations.clear();
+  state.waypoint = null;
+  state.roomLocked = false;
+  state.lastPingMs = null;
+  state.replaying = false;
+  mapView.clearAll();
+  mapView.showError('');
+  closeMapPanel();
   stopMeterDecayLoop();
   releaseWakeLock();
 
@@ -773,6 +1629,7 @@ function exitToLobby(toastMessage = '') {
   state.spaceHeld = false;
 
   els.roomView.classList.add('hidden');
+  els.settingsView.classList.add('hidden');
   els.lobbyView.classList.remove('hidden');
   els.createPin.value = generateRandomPin();
 
@@ -814,7 +1671,7 @@ els.createForm.addEventListener('submit', async (event) => {
 
   const nickname = els.createNickname.value.trim();
   const roomName = els.createRoomName.value.trim();
-  saveNickname(nickname);
+  if (nickname) savePref(STORAGE_KEYS.nickname, nickname);
 
   els.createSubmitBtn.disabled = true;
   try {
@@ -855,7 +1712,7 @@ els.joinForm.addEventListener('submit', async (event) => {
     els.joinPin.focus();
     return;
   }
-  saveNickname(nickname);
+  if (nickname) savePref(STORAGE_KEYS.nickname, nickname);
 
   els.joinSubmitBtn.disabled = true;
   try {
@@ -878,15 +1735,27 @@ els.joinForm.addEventListener('submit', async (event) => {
   }
 });
 
-// Room header & sharing
+// Room header, settings & sharing
+async function copyCompleteInvite() {
+  if (!state.session) return;
+  const link = getInviteUrl(state.session.roomId);
+  const text = [
+    `【線上對講機邀請】`,
+    `房間：${state.session.roomName}`,
+    `房號：${state.session.roomId}`,
+    `密碼：${state.session.pin}`,
+    `連結：${link}`,
+  ].join('\n');
+  const ok = await copyText(text);
+  showToast(ok ? '已複製完整邀請資訊' : '複製失敗，請手動複製');
+}
+
+els.openSettingsBtn.addEventListener('click', openSettings);
+els.closeSettingsBtn.addEventListener('click', closeSettings);
+
 els.leaveRoomBtn.addEventListener('click', () => {
   sendJson({ type: 'leave' });
   exitToLobby('已離開房間');
-});
-
-els.closeRoomBtn.addEventListener('click', () => {
-  if (!window.confirm('確定要解散此房間並結束所有成員的通話嗎？')) return;
-  sendJson({ type: 'close_room' });
 });
 
 els.togglePinBtn.addEventListener('click', () => {
@@ -901,19 +1770,46 @@ els.copyLinkBtn.addEventListener('click', async () => {
   showToast(ok ? '已複製邀請連結（不含密碼）' : '複製失敗，請手動複製網址');
 });
 
-els.copyInviteBtn.addEventListener('click', async () => {
-  if (!state.session) return;
-  const link = getInviteUrl(state.session.roomId);
-  const text = [
-    `【線上對講機邀請】`,
-    `房間：${state.session.roomName}`,
-    `房號：${state.session.roomId}`,
-    `密碼：${state.session.pin}`,
-    `連結：${link}`,
-  ].join('\n');
-  const ok = await copyText(text);
-  showToast(ok ? '已複製完整邀請資訊' : '複製失敗，請手動複製');
+els.copyInviteBtn.addEventListener('click', copyCompleteInvite);
+
+// Replay clip & quick status
+els.replayClipBtn.addEventListener('click', async () => {
+  if (state.replaying) {
+    audio.stopReplay();
+    state.replaying = false;
+    updateMeter(0);
+    updateReplayButton();
+    return;
+  }
+  if (state.txActive || isRemoteSpeaking()) {
+    showToast('通話進行中，暫時無法重聽');
+    return;
+  }
+  const ok = await audio.playLastClip({
+    onLevel: (lvl) => updateMeter(lvl),
+    onEnd: () => {
+      state.replaying = false;
+      updateMeter(0);
+      updateReplayButton();
+    },
+  });
+  if (ok) {
+    state.replaying = true;
+    updateReplayButton();
+  }
 });
+
+for (const chip of els.quickChips) {
+  chip.addEventListener('click', () => {
+    const code = chip.dataset.code;
+    if (!code || !state.connected) {
+      showToast('連線尚未就緒');
+      return;
+    }
+    sendJson({ type: 'quick_status', code });
+    vibrate(15);
+  });
+}
 
 // PTT pointer & keyboard controls
 els.pttBtn.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -960,9 +1856,15 @@ window.addEventListener('blur', () => {
 });
 
 window.addEventListener('keydown', (event) => {
-  if (!state.session || event.code !== 'Space' || event.repeat) return;
+  if (!state.session) return;
+  if (event.code === 'Escape' && state.settingsOpen) {
+    event.preventDefault();
+    closeSettings();
+    return;
+  }
+  if (state.settingsOpen || event.code !== 'Space' || event.repeat) return;
   const tag = document.activeElement?.tagName;
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON' || tag === 'SELECT') return;
   event.preventDefault();
 
   if (state.talkMode === 'toggle') {
@@ -986,13 +1888,14 @@ window.addEventListener('keyup', (event) => {
   }
 });
 
-// Mode switch & utility controls
+// Settings controls
 els.modeHoldBtn.addEventListener('click', () => {
   if (state.talkMode === 'hold') return;
   if (state.txActive || state.pttPending) {
     stopLocalTransmit({ notifyServer: true, playBeep: state.txActive });
   }
   state.talkMode = 'hold';
+  savePref(STORAGE_KEYS.talkMode, 'hold');
   renderRoomState();
 });
 
@@ -1004,26 +1907,87 @@ els.modeToggleBtn.addEventListener('click', () => {
   state.talkMode = 'toggle';
   state.pointerDownId = null;
   state.spaceHeld = false;
+  savePref(STORAGE_KEYS.talkMode, 'toggle');
   renderRoomState();
 });
 
-els.beepsToggleBtn.addEventListener('click', () => {
-  state.beepsEnabled = !state.beepsEnabled;
+els.volumeSlider.addEventListener('input', () => {
+  const pct = Number(els.volumeSlider.value);
+  state.receiveVolume = pct / 100;
+  els.volumeValueText.textContent = `${pct}%`;
+  audio.setReceiveVolume(state.receiveVolume);
+  savePref(STORAGE_KEYS.receiveVolume, String(state.receiveVolume));
+});
+
+els.muteToggleInput.addEventListener('change', () => {
+  state.muted = els.muteToggleInput.checked;
+  audio.setMuted(state.muted);
+  renderRoomState();
+});
+
+els.noiseGateSelect.addEventListener('change', () => {
+  state.noiseGateLevel = Number(els.noiseGateSelect.value);
+  savePref(STORAGE_KEYS.noiseGate, String(state.noiseGateLevel));
+  audio.setNoiseGateLevel(state.noiseGateLevel);
+  const opt = NOISE_GATE_OPTIONS.find((o) => o.level === state.noiseGateLevel);
+  showToast(`降噪門檻：${opt ? opt.label : ''}`);
+});
+
+els.autoReleaseMicToggle.addEventListener('change', () => {
+  state.autoReleaseMic = els.autoReleaseMicToggle.checked;
+  saveBoolPref(STORAGE_KEYS.autoReleaseMic, state.autoReleaseMic);
+  audio.setAutoReleaseMic(state.autoReleaseMic);
+  showToast(state.autoReleaseMic ? '已開啟車用／藍牙省麥模式' : '已關閉省麥模式（保持零延遲開麥）');
+  renderRoomState();
+});
+
+els.beepsToggleInput.addEventListener('change', () => {
+  state.beepsEnabled = els.beepsToggleInput.checked;
+  saveBoolPref(STORAGE_KEYS.beeps, state.beepsEnabled);
   audio.setBeepsEnabled(state.beepsEnabled);
   renderRoomState();
 });
 
-els.filterToggleBtn.addEventListener('click', () => {
-  state.radioFilterEnabled = !state.radioFilterEnabled;
+els.startToneSelect.addEventListener('change', () => {
+  state.startTone = els.startToneSelect.value;
+  savePref(STORAGE_KEYS.startTone, state.startTone);
+  const opt = START_TONE_OPTIONS.find((t) => t.id === state.startTone);
+  showToast(`已選擇開頭音：${opt ? opt.label : state.startTone}`);
+});
+
+els.previewStartToneBtn.addEventListener('click', async () => {
+  try {
+    await audio.previewStartTone(state.startTone);
+  } catch (err) {
+    showToast(err.message || '無法播放試聽音效');
+  }
+});
+
+els.rogerToneSelect.addEventListener('change', () => {
+  state.rogerTone = els.rogerToneSelect.value;
+  savePref(STORAGE_KEYS.rogerTone, state.rogerTone);
+  const opt = ROGER_TONE_OPTIONS.find((t) => t.id === state.rogerTone);
+  showToast(`已選擇結束音：${opt ? opt.label : state.rogerTone}`);
+});
+
+els.previewToneBtn.addEventListener('click', async () => {
+  try {
+    await audio.previewTone(state.rogerTone);
+  } catch (err) {
+    showToast(err.message || '無法播放試聽音效');
+  }
+});
+
+els.filterToggleInput.addEventListener('change', () => {
+  state.radioFilterEnabled = els.filterToggleInput.checked;
+  saveBoolPref(STORAGE_KEYS.radioFilter, state.radioFilterEnabled);
   audio.setRadioFilterEnabled(state.radioFilterEnabled);
   showToast(state.radioFilterEnabled ? '已開啟復古對講機濾波' : '已切換為清晰語音');
   renderRoomState();
 });
 
-els.muteToggleBtn.addEventListener('click', () => {
-  state.muted = !state.muted;
-  audio.setMuted(state.muted);
-  renderRoomState();
+els.keepAwakeToggle.addEventListener('change', () => {
+  setKeepScreenAwake(els.keepAwakeToggle.checked);
 });
 
 els.micStatusBtn.addEventListener('click', async () => {
@@ -1040,24 +2004,184 @@ els.micStatusBtn.addEventListener('click', async () => {
   }
 });
 
+// Host management controls
+els.lockRoomToggle.addEventListener('change', () => {
+  sendJson({ type: 'set_room_lock', locked: els.lockRoomToggle.checked });
+});
+
+els.hostPriorityToggle.addEventListener('change', () => {
+  state.hostPriority = els.hostPriorityToggle.checked;
+  saveBoolPref(STORAGE_KEYS.hostPriority, state.hostPriority);
+  showToast(state.hostPriority ? '已開啟房主緊急插話優先權' : '已關閉房主優先插話');
+  renderRoomState();
+});
+
+els.closeRoomBtn.addEventListener('click', () => {
+  if (!window.confirm('確定要解散此房間並結束所有成員的通話嗎？')) return;
+  sendJson({ type: 'close_room' });
+});
+
+// Location & free map controls
+els.shareLocationToggle.addEventListener('change', () => {
+  if (els.shareLocationToggle.checked) {
+    startLocationSharing();
+  } else {
+    stopLocationSharing({ notifyServer: true, silent: false });
+  }
+});
+
+els.toggleMapBtn.addEventListener('click', () => {
+  if (state.mapOpen) {
+    closeMapPanel();
+  } else {
+    openMapPanel({ fit: state.locations.size > 0 || Boolean(state.waypoint) });
+  }
+});
+
+els.mapThemeBtn.addEventListener('click', () => {
+  state.mapTheme = state.mapTheme === 'dark' ? 'standard' : 'dark';
+  savePref(STORAGE_KEYS.mapTheme, state.mapTheme);
+  mapView.setTheme(state.mapTheme);
+  updateLocationSummary();
+});
+
+els.fitMapBtn.addEventListener('click', () => {
+  if (state.locations.size === 0 && !state.waypoint) {
+    showToast('目前尚無成員位置或集合點');
+    return;
+  }
+  mapView.fitAll();
+});
+
+els.refreshLocationBtn.addEventListener('click', async () => {
+  if (!state.sharingLocation) return;
+  const ok = await fetchAndSendLocation({ isInitial: false });
+  if (ok) {
+    showToast('已更新目前位置');
+  }
+});
+
+els.focusWaypointBtn.addEventListener('click', () => {
+  if (!state.waypoint) return;
+  if (openMapPanel()) {
+    mapView.focusWaypoint();
+  }
+});
+
+els.setWaypointBtn.addEventListener('click', () => {
+  if (!mapView.initialized) {
+    openMapPanel();
+  }
+  state.pickingWaypoint = !state.pickingWaypoint;
+  mapView.setPickWaypointMode(state.pickingWaypoint);
+  els.mapPickHint.classList.toggle('hidden', !state.pickingWaypoint);
+  els.setWaypointBtn.textContent = state.pickingWaypoint ? '取消選取' : '🚩 設定集合點';
+});
+
+els.clearWaypointBtn.addEventListener('click', () => {
+  sendJson({ type: 'clear_waypoint' });
+  showToast('已清除集合點');
+});
+
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && state.session) {
-    requestWakeLock();
+    if (state.keepScreenAwake) {
+      requestWakeLock();
+    }
     if (!state.connected && !state.intentionalLeave && !state.ws) {
       connectWebSocket();
+    }
+    if (state.sharingLocation) {
+      fetchAndSendLocation({ isInitial: false });
     }
   }
 });
 
-// Initialize lobby defaults & invite detection
+// Initialize app, preferences, PWA service worker & auto-rejoin
 (async function init() {
-  const savedNick = loadNickname();
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+
+  const savedNick = loadPref(STORAGE_KEYS.nickname, '');
   els.createNickname.value = savedNick;
   els.joinNickname.value = savedNick;
   els.createPin.value = generateRandomPin();
 
+  state.keepScreenAwake = loadBoolPref(STORAGE_KEYS.keepAwake, true);
+  state.beepsEnabled = loadBoolPref(STORAGE_KEYS.beeps, true);
+  state.radioFilterEnabled = loadBoolPref(STORAGE_KEYS.radioFilter, false);
+  state.autoReleaseMic = loadBoolPref(STORAGE_KEYS.autoReleaseMic, false);
+  state.hostPriority = loadBoolPref(STORAGE_KEYS.hostPriority, false);
+  state.mapTheme = loadPref(STORAGE_KEYS.mapTheme, 'standard') === 'dark' ? 'dark' : 'standard';
+  const savedVol = Number(loadPref(STORAGE_KEYS.receiveVolume, '1'));
+  state.receiveVolume = Number.isFinite(savedVol) ? Math.max(0, Math.min(1.5, savedVol)) : 1.0;
+  state.noiseGateLevel = Number(loadPref(STORAGE_KEYS.noiseGate, '0')) || 0;
+
+  audio.setBeepsEnabled(state.beepsEnabled);
+  audio.setRadioFilterEnabled(state.radioFilterEnabled);
+  audio.setReceiveVolume(state.receiveVolume);
+  audio.setNoiseGateLevel(state.noiseGateLevel);
+  audio.setAutoReleaseMic(state.autoReleaseMic);
+  mapView.setTheme(state.mapTheme);
+
+  const savedMode = loadPref(STORAGE_KEYS.talkMode, 'hold');
+  if (savedMode === 'hold' || savedMode === 'toggle') {
+    state.talkMode = savedMode;
+  }
+
+  const savedStart = loadPref(STORAGE_KEYS.startTone, DEFAULT_START_TONE);
+  state.startTone = START_TONE_OPTIONS.some((t) => t.id === savedStart) ? savedStart : DEFAULT_START_TONE;
+  els.startToneSelect.replaceChildren();
+  for (const tone of START_TONE_OPTIONS) {
+    const opt = document.createElement('option');
+    opt.value = tone.id;
+    opt.textContent = tone.label;
+    els.startToneSelect.appendChild(opt);
+  }
+  els.startToneSelect.value = state.startTone;
+
+  const savedRoger = loadPref(STORAGE_KEYS.rogerTone, DEFAULT_ROGER_TONE);
+  state.rogerTone = ROGER_TONE_OPTIONS.some((t) => t.id === savedRoger) ? savedRoger : DEFAULT_ROGER_TONE;
+  els.rogerToneSelect.replaceChildren();
+  for (const tone of ROGER_TONE_OPTIONS) {
+    const opt = document.createElement('option');
+    opt.value = tone.id;
+    opt.textContent = tone.label;
+    els.rogerToneSelect.appendChild(opt);
+  }
+  els.rogerToneSelect.value = state.rogerTone;
+
+  els.noiseGateSelect.replaceChildren();
+  for (const gate of NOISE_GATE_OPTIONS) {
+    const opt = document.createElement('option');
+    opt.value = String(gate.level);
+    opt.textContent = gate.label;
+    els.noiseGateSelect.appendChild(opt);
+  }
+  els.noiseGateSelect.value = String(state.noiseGateLevel);
+
+  updateWakeLockStatus();
+
   const params = new URLSearchParams(window.location.search);
   const invitedRoom = (params.get('room') || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+
+  // Auto-rejoin active room after accidental refresh (sessionStorage, no PIN stored)
+  const storedSession = loadActiveSession();
+  if (storedSession && (!invitedRoom || invitedRoom === storedSession.roomId)) {
+    try {
+      const check = await fetch(`/api/rooms/${encodeURIComponent(storedSession.roomId)}/meta`);
+      if (check.ok) {
+        enterRoom(storedSession);
+        showToast(`已自動返回房間 ${storedSession.roomId}`);
+        return;
+      }
+      clearActiveSession();
+    } catch {
+      // Fall through to lobby if check fails
+    }
+  }
+
   if (invitedRoom.length === 4) {
     switchLobbyTab('join');
     els.joinRoomId.value = invitedRoom;
@@ -1066,7 +2190,9 @@ document.addEventListener('visibilitychange', () => {
       if (res.ok) {
         const meta = await res.json();
         els.inviteBannerTitle.textContent = `邀請加入：${meta.roomName}（${meta.roomId}）`;
-        els.inviteBannerSub.textContent = `目前在線 ${meta.memberCount} / ${meta.maxMembers} 人，請輸入 6 位數密碼`;
+        els.inviteBannerSub.textContent = meta.locked
+          ? '此房間目前已由房主鎖定，暫停加入'
+          : `目前在線 ${meta.memberCount} / ${meta.maxMembers} 人，請輸入 6 位數密碼`;
         els.inviteBanner.classList.remove('hidden');
         els.joinPin.focus();
       } else {

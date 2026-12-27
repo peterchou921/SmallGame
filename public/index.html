@@ -4,7 +4,15 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
   <meta name="theme-color" content="#0f1419" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="對講機" />
   <title>線上對講機</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="stylesheet" href="/vendor/leaflet/leaflet.css" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -125,21 +133,35 @@
           <div class="conn-line">
             <span id="connDot" class="conn-dot"></span>
             <span id="connText" class="conn-text">連線中…</span>
-            <span id="roomIdBadge" class="room-id-badge">----</span>
+            <span id="pingBadge" class="ping-badge hidden" aria-label="連線延遲">
+              <span class="sig-bars" aria-hidden="true">
+                <span class="sig-bar b1"></span>
+                <span class="sig-bar b2"></span>
+                <span class="sig-bar b3"></span>
+              </span>
+              <span id="pingMsText">--ms</span>
+            </span>
+            <span id="awakeBadge" class="status-pill status-pill-awake hidden" title="螢幕常亮已啟用">☀️ 常亮</span>
+            <span id="mutedBadge" class="status-pill status-pill-muted hidden" title="已開啟收聽靜音">🔇 靜音</span>
+            <span id="lockedBadge" class="status-pill status-pill-locked hidden" title="房間已鎖定">🔒 鎖房</span>
           </div>
           <h2 id="roomNameDisplay" class="room-name">對講頻道</h2>
         </div>
         <div class="room-header-actions">
-          <button id="closeRoomBtn" class="btn btn-danger-ghost btn-sm hidden" type="button">解散</button>
+          <button id="openSettingsBtn" class="btn btn-secondary btn-sm" type="button" aria-label="開啟設定">⚙ 設定</button>
           <button id="leaveRoomBtn" class="btn btn-secondary btn-sm" type="button">離開</button>
         </div>
       </header>
 
-      <section class="share-bar" aria-label="密碼與邀請">
-        <div class="pin-display-group">
-          <span class="pin-caption">密碼</span>
-          <span id="roomPinText" class="pin-value">••••••</span>
-          <button id="togglePinBtn" class="icon-btn" type="button" aria-label="顯示或隱藏密碼" title="顯示或隱藏密碼">👁</button>
+      <!-- 房間資訊與邀請（常用機能置於主畫面） -->
+      <section class="share-bar" aria-label="房間資訊與邀請">
+        <div class="share-meta">
+          <span id="roomIdBadge" class="room-id-badge">----</span>
+          <div class="pin-display-group">
+            <span class="pin-caption">密碼</span>
+            <span id="roomPinText" class="pin-value">••••••</span>
+            <button id="togglePinBtn" class="icon-btn" type="button" aria-label="顯示或隱藏密碼" title="顯示或隱藏密碼">👁</button>
+          </div>
         </div>
         <div class="share-actions">
           <button id="copyLinkBtn" class="btn btn-secondary btn-sm" type="button">複製連結</button>
@@ -155,7 +177,11 @@
         </div>
         <div id="lcdStatusMain" class="lcd-main">頻道空閒，按下即可發話</div>
         <div id="lcdStatusSub" class="lcd-sub">同時僅限一人說話，音質清晰低延遲</div>
+        <div id="quickStatusTicker" class="lcd-ticker hidden" role="status"></div>
         <div id="meterBars" class="meter-bars" aria-hidden="true"></div>
+        <div class="lcd-footer-actions">
+          <button id="replayClipBtn" class="lcd-replay-btn hidden" type="button">↺ 重聽上一句</button>
+        </div>
       </section>
 
       <!-- 中央大顆 PTT 按鈕 -->
@@ -175,31 +201,67 @@
             <span id="pttHint" class="ptt-hint">放開結束 · 支援空白鍵</span>
           </span>
         </button>
+        <div id="talkModeBadge" class="talk-mode-caption">目前模式：按住說話 (PTT)</div>
 
-        <div class="mode-switch" role="group" aria-label="發話模式">
-          <button id="modeHoldBtn" class="mode-btn active" type="button">按住說話 (PTT)</button>
-          <button id="modeToggleBtn" class="mode-btn" type="button">點擊鎖定開麥</button>
+        <!-- 低干擾快速狀態列 -->
+        <div class="quick-status-bar" role="group" aria-label="快速狀態訊息">
+          <button class="quick-chip" type="button" data-code="roger">收到 👍</button>
+          <button class="quick-chip" type="button" data-code="wait">等我一下 ✋</button>
+          <button class="quick-chip" type="button" data-code="traffic">前面塞車 🚗</button>
+          <button class="quick-chip" type="button" data-code="pullover">先靠邊停 🅿️</button>
+          <button class="quick-chip" type="button" data-code="onway">已在路上 🏃</button>
         </div>
       </section>
 
-      <!-- 快捷控制列 -->
-      <section class="utility-grid" aria-label="通話設定">
-        <button id="beepsToggleBtn" class="util-btn active" type="button">
-          <span class="util-dot"></span>
-          <span>提示音</span>
-        </button>
-        <button id="filterToggleBtn" class="util-btn" type="button">
-          <span class="util-dot"></span>
-          <span>復古濾波</span>
-        </button>
-        <button id="muteToggleBtn" class="util-btn" type="button">
-          <span class="util-dot"></span>
-          <span>收聽靜音</span>
-        </button>
-        <button id="micStatusBtn" class="util-btn" type="button">
-          <span class="util-dot"></span>
-          <span id="micStatusText">啟用麥克風</span>
-        </button>
+      <!-- 位置分享與免費地圖 -->
+      <section id="locationSection" class="location-section" aria-label="位置分享與地圖">
+        <div class="location-header-row">
+          <label class="switch-label" for="shareLocationToggle">
+            <span class="switch-copy">
+              <span class="switch-title">分享我的位置</span>
+              <span id="locationStatusText" class="switch-sub">未開啟 · 每 10 秒更新，僅房間成員可見</span>
+            </span>
+            <span class="switch-control">
+              <input id="shareLocationToggle" type="checkbox" role="switch" aria-checked="false" />
+              <span class="switch-track" aria-hidden="true">
+                <span class="switch-thumb"></span>
+              </span>
+            </span>
+          </label>
+          <button id="toggleMapBtn" class="btn btn-secondary btn-sm map-toggle-btn" type="button">
+            <span>🗺 開啟地圖</span>
+            <span id="mapSharingBadge" class="map-count-badge hidden">0</span>
+          </button>
+        </div>
+
+        <div id="waypointBanner" class="waypoint-banner hidden" role="status">
+          <div class="waypoint-info">
+            <div id="waypointTitle" class="waypoint-title">🚩 集合點</div>
+            <div id="waypointSub" class="waypoint-sub"></div>
+          </div>
+          <div class="waypoint-actions">
+            <button id="focusWaypointBtn" class="btn btn-secondary btn-sm" type="button">定位</button>
+            <a id="navWaypointLink" class="btn btn-accent-soft btn-sm waypoint-nav-link" target="_blank" rel="noopener noreferrer">導航 ↗</a>
+          </div>
+        </div>
+
+        <div id="mapPanel" class="map-panel hidden">
+          <div id="mapErrorBanner" class="alert alert-error map-error hidden" role="alert"></div>
+          <div id="mapPickHint" class="map-pick-hint hidden">請在地圖上點一下選擇集合點位置…</div>
+          <div class="map-toolbar">
+            <span id="mapToolbarText" class="map-toolbar-text">尚無成員分享位置</span>
+            <div class="map-toolbar-actions">
+              <button id="mapThemeBtn" class="btn btn-secondary btn-sm" type="button" title="切換標準或夜間深色地圖">🌙 深色</button>
+              <button id="refreshLocationBtn" class="btn btn-secondary btn-sm hidden" type="button">更新</button>
+              <button id="fitMapBtn" class="btn btn-accent-soft btn-sm" type="button">總覽</button>
+            </div>
+          </div>
+          <div id="hostWaypointToolbar" class="map-host-toolbar hidden">
+            <button id="setWaypointBtn" class="btn btn-secondary btn-sm" type="button">🚩 設定集合點</button>
+            <button id="clearWaypointBtn" class="btn btn-danger-ghost btn-sm hidden" type="button">清除集合點</button>
+          </div>
+          <div id="leafletMapContainer" class="map-canvas" aria-label="成員位置地圖"></div>
+        </div>
       </section>
 
       <!-- 在線成員 -->
@@ -215,10 +277,206 @@
         使用期間請保持網頁在前景畫面，避免手機系統暫停麥克風與連線。
       </div>
     </main>
+
+    <!-- 設定頁面（保持連線不中斷） -->
+    <main id="settingsView" class="card settings-card hidden" aria-label="設定頁面">
+      <header class="settings-header">
+        <button id="closeSettingsBtn" class="btn btn-secondary btn-sm" type="button">← 返回對講</button>
+        <h2 class="settings-title">設定</h2>
+        <div class="settings-conn" title="背景保持連線中">
+          <span id="settingsConnDot" class="conn-dot"></span>
+          <span id="settingsConnText" class="conn-text">連線中…</span>
+        </div>
+      </header>
+
+      <!-- 區塊 1：通話與發話 -->
+      <section class="settings-group" aria-label="通話與發話設定">
+        <h3 class="settings-group-title">通話與發話</h3>
+
+        <div class="settings-field">
+          <span class="switch-title">發話模式</span>
+          <div class="mode-switch" role="group" aria-label="發話模式">
+            <button id="modeHoldBtn" class="mode-btn active" type="button">按住說話 (PTT)</button>
+            <button id="modeToggleBtn" class="mode-btn" type="button">點擊鎖定開麥</button>
+          </div>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-field">
+          <div class="slider-header">
+            <label class="switch-title" for="volumeSlider">接收音量</label>
+            <span id="volumeValueText" class="slider-value">100%</span>
+          </div>
+          <input id="volumeSlider" class="volume-slider" type="range" min="0" max="150" step="5" value="100" />
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <label class="switch-label" for="muteToggleInput">
+          <span class="switch-copy">
+            <span class="switch-title">收聽靜音</span>
+            <span class="switch-sub">開啟後不播放其他成員語音與提示音</span>
+          </span>
+          <span class="switch-control">
+            <input id="muteToggleInput" type="checkbox" role="switch" aria-checked="false" />
+            <span class="switch-track" aria-hidden="true">
+              <span class="switch-thumb"></span>
+            </span>
+          </span>
+        </label>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-field">
+          <label class="switch-title" for="noiseGateSelect">降噪門檻（風切聲過濾）</label>
+          <select id="noiseGateSelect" class="tone-select" aria-label="降噪門檻"></select>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <label class="switch-label" for="autoReleaseMicToggle">
+          <span class="switch-copy">
+            <span class="switch-title">車用／藍牙省麥模式</span>
+            <span class="switch-sub">放開 3 秒自動釋放麥克風，讓 CarPlay／藍牙恢復高音質媒體模式</span>
+          </span>
+          <span class="switch-control">
+            <input id="autoReleaseMicToggle" type="checkbox" role="switch" aria-checked="false" />
+            <span class="switch-track" aria-hidden="true">
+              <span class="switch-thumb"></span>
+            </span>
+          </span>
+        </label>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-action-row">
+          <div class="switch-copy">
+            <span class="switch-title">麥克風權限</span>
+            <span class="switch-sub">可先授權，避免首次按發話時延遲</span>
+          </div>
+          <button id="micStatusBtn" class="util-btn settings-inline-btn" type="button">
+            <span class="util-dot"></span>
+            <span id="micStatusText">啟用麥克風</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- 區塊 2：音效與拍碼聲 -->
+      <section class="settings-group" aria-label="音效與拍碼聲設定">
+        <h3 class="settings-group-title">音效與拍碼聲</h3>
+
+        <label class="switch-label" for="beepsToggleInput">
+          <span class="switch-copy">
+            <span class="switch-title">提示音</span>
+            <span class="switch-sub">發話開始與結束時播放提示音</span>
+          </span>
+          <span class="switch-control">
+            <input id="beepsToggleInput" type="checkbox" role="switch" aria-checked="true" checked />
+            <span class="switch-track" aria-hidden="true">
+              <span class="switch-thumb"></span>
+            </span>
+          </span>
+        </label>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-field">
+          <label class="switch-title" for="startToneSelect">開頭音（發話拍碼聲）</label>
+          <div class="tone-controls">
+            <select id="startToneSelect" class="tone-select" aria-label="選擇開頭音"></select>
+            <button id="previewStartToneBtn" class="btn btn-secondary btn-sm" type="button">🔊 試聽</button>
+          </div>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-field">
+          <label class="switch-title" for="rogerToneSelect">結束音（拍碼聲）</label>
+          <div class="tone-controls">
+            <select id="rogerToneSelect" class="tone-select" aria-label="選擇結束音"></select>
+            <button id="previewToneBtn" class="btn btn-secondary btn-sm" type="button">🔊 試聽</button>
+          </div>
+        </div>
+
+        <div class="settings-divider"></div>
+
+        <label class="switch-label" for="filterToggleInput">
+          <span class="switch-copy">
+            <span class="switch-title">復古對講機濾波</span>
+            <span class="switch-sub">套用經典無線電語音頻段濾波</span>
+          </span>
+          <span class="switch-control">
+            <input id="filterToggleInput" type="checkbox" role="switch" aria-checked="false" />
+            <span class="switch-track" aria-hidden="true">
+              <span class="switch-thumb"></span>
+            </span>
+          </span>
+        </label>
+      </section>
+
+      <!-- 區塊 3：螢幕與電源 -->
+      <section class="settings-group" aria-label="螢幕與電源設定">
+        <h3 class="settings-group-title">螢幕與電源</h3>
+
+        <label class="switch-label" for="keepAwakeToggle">
+          <span class="switch-copy">
+            <span class="switch-title">保持螢幕常亮</span>
+            <span id="wakeLockStatusText" class="switch-sub">已啟用 · 畫面將保持常亮</span>
+          </span>
+          <span class="switch-control">
+            <input id="keepAwakeToggle" type="checkbox" role="switch" aria-checked="true" checked />
+            <span class="switch-track" aria-hidden="true">
+              <span class="switch-thumb"></span>
+            </span>
+          </span>
+        </label>
+      </section>
+
+      <!-- 區塊 4：房主管理 -->
+      <section id="hostControlsGroup" class="settings-group hidden" aria-label="房主管理">
+        <h3 class="settings-group-title">房主管理</h3>
+
+        <label class="switch-label" for="lockRoomToggle">
+          <span class="switch-copy">
+            <span class="switch-title">鎖定房間</span>
+            <span class="switch-sub">開啟後暫停新成員加入（防止密碼外流）</span>
+          </span>
+          <span class="switch-control">
+            <input id="lockRoomToggle" type="checkbox" role="switch" aria-checked="false" />
+            <span class="switch-track" aria-hidden="true">
+              <span class="switch-thumb"></span>
+            </span>
+          </span>
+        </label>
+
+        <div class="settings-divider"></div>
+
+        <label class="switch-label" for="hostPriorityToggle">
+          <span class="switch-copy">
+            <span class="switch-title">房主緊急插話優先權</span>
+            <span class="switch-sub">開啟後房主按發話可立即中斷目前佔線者</span>
+          </span>
+          <span class="switch-control">
+            <input id="hostPriorityToggle" type="checkbox" role="switch" aria-checked="false" />
+            <span class="switch-track" aria-hidden="true">
+              <span class="switch-thumb"></span>
+            </span>
+          </span>
+        </label>
+
+        <div class="settings-divider"></div>
+
+        <div class="settings-danger-row">
+          <button id="closeRoomBtn" class="btn btn-danger-ghost btn-sm settings-full-btn" type="button">解散此房間</button>
+        </div>
+      </section>
+    </main>
   </div>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
+  <script src="/vendor/leaflet/leaflet.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>
