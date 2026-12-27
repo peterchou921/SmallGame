@@ -888,10 +888,6 @@ export function createWalkieTalkieServer(options = {}) {
           break;
         }
         case 'set_waypoint': {
-          if (room.hostPeerId !== peer.id) {
-            safeSendJson(ws, { type: 'error', message: '只有房主可以設定集合點' });
-            return;
-          }
           const { lat, lng } = msg;
           if (!isValidLatLng(lat, lng)) {
             safeSendJson(ws, { type: 'error', message: '集合點座標無效' });
@@ -909,12 +905,8 @@ export function createWalkieTalkieServer(options = {}) {
           break;
         }
         case 'clear_waypoint':
-          if (room.hostPeerId !== peer.id) {
-            safeSendJson(ws, { type: 'error', message: '只有房主可以清除集合點' });
-            return;
-          }
           room.waypoint = null;
-          broadcastJson(room, { type: 'waypoint_updated', waypoint: null });
+          broadcastJson(room, { type: 'waypoint_updated', waypoint: null, clearedBy: peer.nickname });
           break;
         case 'set_room_lock':
           if (room.hostPeerId !== peer.id) {

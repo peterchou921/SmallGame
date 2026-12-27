@@ -376,7 +376,7 @@ export class RoomMapView {
 
       const sub = document.createElement('div');
       sub.className = 'map-info-line';
-      sub.textContent = `由 ${waypoint.setBy || '房主'} 設定 · ${formatTime(waypoint.updatedAt)}`;
+      sub.textContent = `由 ${waypoint.setBy || '成員'} 設定 · ${formatTime(waypoint.updatedAt)}`;
       wrap.appendChild(sub);
 
       const navLink = document.createElement('a');

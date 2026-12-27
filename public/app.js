@@ -655,8 +655,7 @@ function showMapError(message) {
 
 function updateWaypointBanner() {
   const wp = state.waypoint;
-  const isHost = Boolean(state.session && state.hostPeerId === state.session.peerId);
-  els.clearWaypointBtn.classList.toggle('hidden', !(isHost && wp));
+  els.clearWaypointBtn.classList.toggle('hidden', !wp);
 
   if (!wp) {
     els.waypointBanner.classList.add('hidden');
@@ -669,9 +668,9 @@ function updateWaypointBanner() {
   if (selfLoc && Number.isFinite(selfLoc.lat) && Number.isFinite(selfLoc.lng)) {
     const dist = calcDistanceMeters(selfLoc.lat, selfLoc.lng, wp.lat, wp.lng);
     const bearing = calcBearingLabel(selfLoc.lat, selfLoc.lng, wp.lat, wp.lng);
-    els.waypointSub.textContent = `距離你 ${formatDistance(dist)}（往${bearing}） · ${wp.setBy || '房主'}設定`;
+    els.waypointSub.textContent = `距離你 ${formatDistance(dist)}（往${bearing}） · ${wp.setBy || '成員'}設定`;
   } else {
-    els.waypointSub.textContent = `由 ${wp.setBy || '房主'}設定`;
+    els.waypointSub.textContent = `由 ${wp.setBy || '成員'}設定`;
   }
   els.navWaypointLink.href = `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${wp.lat},${wp.lng}`)}`;
 }
@@ -706,8 +705,6 @@ function updateLocationSummary() {
   els.shareLocationToggle.checked = state.sharingLocation;
   els.shareLocationToggle.setAttribute('aria-checked', String(state.sharingLocation));
 
-  const isHost = Boolean(state.session && state.hostPeerId === state.session.peerId);
-  els.hostWaypointToolbar.classList.toggle('hidden', !isHost);
   updateWaypointBanner();
 }
 
@@ -1018,7 +1015,6 @@ function renderRoomState() {
 
   const isHost = state.hostPeerId === state.session.peerId;
   els.hostControlsGroup.classList.toggle('hidden', !isHost);
-  els.hostWaypointToolbar.classList.toggle('hidden', !isHost);
 
   const connLabel = state.connected ? '已連線' : '重連中…';
   const isOffline = !state.connected && state.reconnectAttempt > 0;
@@ -1378,7 +1374,9 @@ function connectWebSocket() {
         }
         updateLocationSummary();
         if (state.waypoint) {
-          showToast(`集合點已更新：${state.waypoint.label}`, 3000);
+          showToast(`${state.waypoint.setBy || '成員'} 設定了集合點：${state.waypoint.label}`, 3000);
+        } else if (msg.clearedBy) {
+          showToast(`${msg.clearedBy} 已清除集合點`, 2600);
         }
         break;
 

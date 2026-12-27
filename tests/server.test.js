@@ -461,17 +461,17 @@ test('host priority interrupt, waypoint, room lock, kick_peer, and transfer_host
     host.ws.send(JSON.stringify({ type: 'ptt_end' }));
     await g1.waitFor((m) => m.kind === 'json' && m.data.type === 'floor_released');
 
-    // Non-host cannot set waypoint
-    g1.ws.send(JSON.stringify({ type: 'set_waypoint', lat: 25.0, lng: 121.5, label: 'Nope' }));
-    await g1.waitFor((m) => m.kind === 'json' && m.data.type === 'error');
-
-    // Host sets & clears waypoint
-    host.ws.send(JSON.stringify({ type: 'set_waypoint', lat: 24.99, lng: 121.45, label: '關西休息站' }));
+    // Any member (non-host) can set waypoint
+    g1.ws.send(JSON.stringify({ type: 'set_waypoint', lat: 25.0, lng: 121.5, label: '關西休息站' }));
     const wpSet = await g2.waitFor((m) => m.kind === 'json' && m.data.type === 'waypoint_updated');
     assert.equal(wpSet.data.waypoint.label, '關西休息站');
-    host.ws.send(JSON.stringify({ type: 'clear_waypoint' }));
-    const wpClear = await g2.waitFor((m) => m.kind === 'json' && m.data.type === 'waypoint_updated' && m.data.waypoint === null);
+    assert.equal(wpSet.data.waypoint.setBy, 'Car1');
+
+    // Either host or member can clear waypoint
+    g2.ws.send(JSON.stringify({ type: 'clear_waypoint' }));
+    const wpClear = await host.waitFor((m) => m.kind === 'json' && m.data.type === 'waypoint_updated' && m.data.waypoint === null);
     assert.equal(wpClear.data.waypoint, null);
+    assert.equal(wpClear.data.clearedBy, 'Car2');
 
     // Room lock blocks new joins with 423
     host.ws.send(JSON.stringify({ type: 'set_room_lock', locked: true }));
